@@ -580,6 +580,8 @@ export function buildMetaResponse({
       url: metaMap.doc_url || '',
       exportedAt: metaMap.exported_at || '',
       importedAt: metaMap.imported_at || '',
+      lastSyncedAt: metaMap.last_sync_at || metaMap.imported_at || '',
+      lastSyncStatus: metaMap.last_sync_status || '',
       tabs: tabs.map((row) => ({ ...row })),
     },
   }

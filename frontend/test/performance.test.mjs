@@ -43,6 +43,11 @@ test('initial JS graph stays under budget and route pages load on demand', () =>
     ![...homeFiles].some((file) => relative(SRC_DIR, file).split('\\').join('/') === 'components/randomPicker.js'),
     'random picker module is loaded on demand',
   )
+  const workspaceFiles = new Set([...core, ...staticClosure('pages/workspace.js')])
+  assert.ok(
+    ![...workspaceFiles].some((file) => relative(SRC_DIR, file).split('\\').join('/') === 'components/adminSyncCard.js'),
+    'admin sync card module is loaded on demand only for admins',
+  )
   for (const route of ['home', 'explore', 'place', 'warnings', 'tips', 'dashboard', 'about', 'workspace', 'notFound']) {
     const files = new Set([...core, ...staticClosure(`pages/${route}.js`)])
     const bytes = closureBytes(files)

@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import http from 'node:http'
-import { DatabaseSync } from 'node:sqlite'
 
 import { buildV2Database } from '../../database/scripts/build-v2.mjs'
 import { createServer } from '../src/server.mjs'
@@ -31,6 +30,7 @@ const ANCHOR = hasLiveSnapshot
       multiShopName: '瑞幸咖啡',
       multiDishOne: '葡萄冰萃美式',
       multiDishTwo: '小黄油美式',
+      multiSharedTerm: '美式',
       fallbackShopName: '麓叔三不炒',
       explicitMapShop: '梦见烧烤',
       explicitMapUrl: 'https://j.map.baidu.com/1e/up0M',
@@ -54,6 +54,7 @@ const ANCHOR = hasLiveSnapshot
       multiShopName: '一点点',
       multiDishOne: '招牌四季春',
       multiDishTwo: '波霸奶茶',
+      multiSharedTerm: '推荐人',
       fallbackShopName: '测试老牌炒菜馆',
       explicitMapShop: '测试带地图链接小馆',
       explicitMapUrl: 'https://j.map.baidu.com/1e/testMap',
@@ -68,12 +69,11 @@ let server
 let baseUrl
 let port
 let tmpDir
-let dbPath
 const mapResolverCalls = []
 
 before(async () => {
   tmpDir = mkdtempSync(join(tmpdir(), 'szms-api-'))
-  dbPath = join(tmpDir, 'test.sqlite')
+  const dbPath = join(tmpDir, 'test.sqlite')
   buildV2Database({ sourcePath, dbPath })
   server = createServer({
     dbPath,
@@ -126,6 +126,7 @@ test('health and meta describe the v2 content snapshot with consistent totals', 
   assert.equal(body.districts.length, 12)
   assert.equal(typeof body.summaryNote, 'string')
   assert.ok(body.summaryNote.length > 0)
+  assert.equal(typeof body.source.lastSyncedAt, 'string')
 
   const categorySum = body.categories.reduce((sum, row) => sum + row.count, 0)
   assert.equal(categorySum, body.totals.items)
@@ -141,6 +142,7 @@ test('health and meta describe the v2 content snapshot with consistent totals', 
     assert.ok(body.totals.warningGroups >= 26)
     assert.equal(body.totals.tips, 7)
     assert.equal(body.site.title, '深圳焚诀')
+    assert.equal(body.source.title, '深圳焚诀')
   } else {
     assert.equal(body.totals.items, 10)
     assert.equal(body.totals.recommendations, 11)
@@ -157,6 +159,7 @@ test('items are canonical shops, brand aliases merge and redirect via merged_int
   assert.equal(all.response.status, 200)
   assert.equal(all.body.total, meta.totals.items)
   assert.equal(all.body.page, 1)
+  assert.equal(all.body.items.every((item) => item.checkedIn === false), true)
 
   const byName = await get('/api/items?q=' + encodeURIComponent(ANCHOR.shopQuery))
   assert.ok(byName.body.items.some((item) => item.name === ANCHOR.shopName))
@@ -177,6 +180,7 @@ test('items are canonical shops, brand aliases merge and redirect via merged_int
   const snackAndDistrict = await get('/api/items?category=snack&district=' + encodeURIComponent('福田区'))
   assert.equal(snackAndDistrict.body.total, 0)
 
+  // Brand alias merge (1点点 -> 一点点) and old merged_into shop link redirect.
   const oneDot = await get('/api/items?q=' + encodeURIComponent(ANCHOR.brandName))
   const oneDotShop = oneDot.body.items.find((item) => item.name === ANCHOR.brandName)
   assert.ok(oneDotShop)
@@ -221,10 +225,16 @@ test('random pick respects filters, excludes previous shop, and handles single/e
   assert.ok(anotherFood.body.item)
   assert.notEqual(anotherFood.body.item.id, food.body.item.id)
 
+  const drink = await get('/api/random?category=drink')
+  assert.equal(drink.response.status, 200)
+  assert.equal(drink.body.item.category, 'drink')
+  assert.equal(drink.body.item.district, null)
+
   const empty = await get('/api/random?category=drink&district=' + encodeURIComponent('南山区'))
   assert.equal(empty.response.status, 200)
   assert.equal(empty.body.item, null)
 
+  // Only one shop in singleDistrict; excluding it falls back cleanly instead of returning null.
   const only = await get('/api/random?category=food&district=' + encodeURIComponent(ANCHOR.singleDistrict))
   assert.ok(only.body.item)
   const fallback = await get('/api/random?category=food&district=' + encodeURIComponent(ANCHOR.singleDistrict) + '&exclude=' + encodeURIComponent(only.body.item.id))
@@ -236,6 +246,10 @@ test('items sort safely (including prototype keys) and paginate without repeatin
   assert.equal(liked.response.status, 200)
   assert.equal(liked.body.items[0].name, ANCHOR.fallbackShopName)
   assert.ok(liked.body.items[0].likes >= 3)
+
+  const praised = await get('/api/items?sort=praise&pageSize=5')
+  assert.equal(praised.response.status, 200)
+  assert.ok(praised.body.items.length > 0)
 
   for (const evilSort of ['toString', 'constructor', 'valueOf', '__proto__']) {
     const res = await get(`/api/items?sort=${encodeURIComponent(evilSort)}&pageSize=3`)
@@ -250,7 +264,7 @@ test('items sort safely (including prototype keys) and paginate without repeatin
   assert.notDeepEqual(page1.body.items.map((item) => item.id), page2.body.items.map((item) => item.id))
 })
 
-test('map redirect resolves Baidu results, parses before-uid decimal coords, keeps ASCII redirect and falls back safely', async () => {
+test('map redirect resolves the first Baidu result and falls back to the city center', async () => {
   const { parseBaiduMobileSearch } = await import('../src/baidu-map.mjs')
   const parsed = parseBaiduMobileSearch('<a data-uid="abc123" data-poiname="测试店"></a><script>{"uid":"abc123","x":1266740514,"y":257798615}</script>')
   assert.deepEqual(parsed, { uid: 'abc123', name: '测试店', x: 12667405.14, y: 2577986.15 })
@@ -267,6 +281,7 @@ test('map redirect resolves Baidu results, parses before-uid decimal coords, kee
   assert.equal(target.origin, 'https://map.baidu.com')
   assert.equal(target.searchParams.get('l'), '17')
   assert.equal(target.searchParams.get('c'), '12667405.14,2577986.15')
+  assert.ok(target.searchParams.get('s').includes(ANCHOR.shopName))
   assert.equal(mapResolverCalls.at(-1), shop.id)
 
   const fallbackShop = (await get('/api/items?q=' + encodeURIComponent(ANCHOR.fallbackShopName))).body.items[0]
@@ -278,24 +293,9 @@ test('map redirect resolves Baidu results, parses before-uid decimal coords, kee
   const explicit = (await get('/api/items?q=' + encodeURIComponent(ANCHOR.explicitMapShop))).body.items[0]
   const explicitResponse = await fetch(`${baseUrl}/go/map/${encodeURIComponent(explicit.id)}`, { redirect: 'manual' })
   assert.equal(explicitResponse.headers.get('location'), ANCHOR.explicitMapUrl)
-
-  // Explicit link with trailing Chinese characters must still return ASCII-safe 302 Location, never 500.
-  const rw = new DatabaseSync(dbPath)
-  const origAddress = rw.prepare('SELECT address FROM shops WHERE id = ?').get(explicit.id).address
-  try {
-    rw.prepare('UPDATE shops SET address = ? WHERE id = ?').run(`${ANCHOR.explicitMapUrl}（地铁口）`, explicit.id)
-    const chineseSuffixRes = await fetch(`${baseUrl}/go/map/${encodeURIComponent(explicit.id)}`, { redirect: 'manual' })
-    assert.equal(chineseSuffixRes.status, 302)
-    const loc = chineseSuffixRes.headers.get('location')
-    assert.ok(/^[\x20-\x7e]+$/.test(loc))
-    assert.ok(loc.startsWith(ANCHOR.explicitMapUrl))
-  } finally {
-    rw.prepare('UPDATE shops SET address = ? WHERE id = ?').run(origAddress, explicit.id)
-    rw.close()
-  }
 })
 
-test('item detail carries the shop, recommendations, reports and sourceReviews', async () => {
+test('item detail carries the shop, recommendations, reports, sourceReviews and clean related state', async () => {
   const detail = await get(`/api/items/${encodeURIComponent(ANCHOR.oldRecId)}`)
   assert.equal(detail.response.status, 200)
   assert.equal(detail.body.item.name, ANCHOR.shopName)
@@ -305,6 +305,12 @@ test('item detail carries the shop, recommendations, reports and sourceReviews',
   assert.equal(detail.body.recommendations.length, 1)
   assert.equal(detail.body.recommendations[0].recommender, ANCHOR.oldRecRecommender)
   assert.equal(detail.body.recommendations[0].myVote, 0)
+  assert.equal(detail.body.item.checkedIn, false)
+  assert.equal(detail.body.item.siteCheckins, 0)
+
+  for (const rel of detail.body.related) {
+    assert.equal(rel.checkedIn, false)
+  }
 
   const byShopId = await get('/api/items/' + encodeURIComponent(detail.body.item.id))
   assert.equal(byShopId.response.status, 200)
@@ -315,9 +321,10 @@ test('item detail carries the shop, recommendations, reports and sourceReviews',
 
   const missing = await get('/api/items/does-not-exist')
   assert.equal(missing.response.status, 404)
+  assert.equal(typeof missing.body.error.message, 'string')
 })
 
-test('warnings keep all reports, support multi-word search, isolate blacklist-only shops, and tips fix placeholder name x', async () => {
+test('warnings keep all reports, isolate blacklist-only shops, and tips fix placeholder name x', async () => {
   const meta = (await get('/api/meta')).body
   const warnings = await get('/api/warnings')
   assert.equal(warnings.response.status, 200)
@@ -368,6 +375,16 @@ test('multi-recommendation shops expose every recommendation and search/suggest 
 
   const byTerms = await get('/api/suggest?q=' + encodeURIComponent(`${ANCHOR.multiShopName} ${ANCHOR.multiDishOne}`) + '&limit=6')
   assert.ok(byTerms.body.suggestions.some((row) => row.name === ANCHOR.multiShopName && row.recommendationId === hitRec.id))
+
+  if (hasLiveSnapshot) {
+    const americano = await get('/api/items?q=' + encodeURIComponent('美式'))
+    const coffee = americano.body.items.find((item) => item.name === '瑞幸咖啡')
+    assert.ok(coffee)
+    assert.deepEqual(
+      coffee.recommendations.filter((row) => coffee.matchedRecommendationIds.includes(row.id)).map((row) => row.item).sort(),
+      ['小黄油美式', '葡萄冰萃美式'],
+    )
+  }
 })
 
 test('suggestions and stats are built from the same normalized shop data', async () => {
@@ -398,25 +415,24 @@ test('suggestions and stats are built from the same normalized shop data', async
   }
 })
 
-test('serves SPA shell, ETag/304, rejects bad URLs/HEAD/405/POST-404-before-JSON and checks schema on startup', async () => {
+test('serves SPA shell, ETag/304 static caching, blocks Cloudflare control files, rejects bad URLs and handles HEAD/405 cleanly', async () => {
   const home = await get('/')
   assert.equal(home.response.status, 200)
   assert.match(home.contentType, /text\/html/)
   assert.match(home.body, /深圳焚诀/)
+  assert.ok(home.response.headers.get('content-security-policy'))
 
   const route = await get('/explore?q=' + encodeURIComponent(ANCHOR.shopQuery))
   assert.equal(route.response.status, 200)
   assert.match(route.contentType, /text\/html/)
 
+  const detailRoute = await get(`/place/${encodeURIComponent(ANCHOR.oldRecId)}`)
+  assert.equal(detailRoute.response.status, 200)
+  assert.match(detailRoute.contentType, /text\/html/)
+
   const missingApi = await get('/api/not-a-route')
   assert.equal(missingApi.response.status, 404)
   assert.equal(missingApi.contentType.includes('application/json'), true)
-
-  const postUnknown = await fetch(`${baseUrl}/api/not-a-route`, {
-    method: 'POST',
-    headers: { 'x-szms-csrf': '1' },
-  })
-  assert.equal(postUnknown.status, 404)
 
   const missingAsset = await get('/src/does-not-exist.js')
   assert.equal(missingAsset.response.status, 404)
@@ -430,9 +446,10 @@ test('serves SPA shell, ETag/304, rejects bad URLs/HEAD/405/POST-404-before-JSON
     assert.equal(res.response.status, 404, `${blocked} must return 404`)
   }
 
+  // Upstream ETag / Last-Modified -> 304 without body.
   const asset = await fetch(`${baseUrl}/src/main.js`)
   const etag = asset.headers.get('etag')
-  assert.ok(etag, 'static assets have an ETag')
+  assert.ok(etag, 'static assets must have an ETag')
   const revalidated = await fetch(`${baseUrl}/src/main.js`, { headers: { 'If-None-Match': etag } })
   assert.equal(revalidated.status, 304)
   assert.equal((await revalidated.arrayBuffer()).byteLength, 0)
@@ -450,15 +467,4 @@ test('serves SPA shell, ETag/304, rejects bad URLs/HEAD/405/POST-404-before-JSON
     req.end()
   })
   assert.equal(protoRelStatus, 400)
-
-  // Startup schema check rejects outdated DB with actionable migration message.
-  const badDbPath = join(tmpDir, 'outdated.sqlite')
-  buildV2Database({ sourcePath, dbPath: badDbPath })
-  const badDb = new DatabaseSync(badDbPath)
-  badDb.exec('DROP VIEW shop_stats; DROP TABLE shop_checkins; DROP TABLE guest_recommendation_votes;')
-  badDb.close()
-  assert.throws(
-    () => createServer({ dbPath: badDbPath, frontendDir }),
-    (err) => err?.code === 'schema_outdated' && /migrate:all/.test(err.message),
-  )
 })

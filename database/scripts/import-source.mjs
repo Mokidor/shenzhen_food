@@ -6,8 +6,9 @@
  * resurrected to `active` if they reappear in the source snapshot, while
  * `status = 'merged'` (admin-merged or BRAND_ALIASES stubs) is preserved.
  *
- * Community tables (`users`, `invite_codes`, `auth_identities`, `oauth_states`,
- * `sessions`, `submissions`, `recommendation_votes`, `legacy_shop_votes`,
+ * Community & guest tables (`users`, `invite_codes`, `auth_identities`,
+ * `oauth_states`, `sessions`, `submissions`, `recommendation_votes`,
+ * `guest_recommendation_votes`, `legacy_shop_votes`, `shop_checkins`,
  * `shop_reviews`, `source_commenter_accounts`, `moderation_log`) and
  * user-origin content are preserved. `source_reviews` is rebuilt from the
  * approved commenter mapping after each source merge.
@@ -18,11 +19,15 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 
-import { CATEGORY_INFO } from './build-db.mjs'
 import { buildV2Database } from './build-v2.mjs'
 import { backupDatabase } from './backup-db.mjs'
 import { extractSourceFollowups } from './source-reviews.mjs'
 import { hasFlag, parseFlag } from '../lib/cli-args.mjs'
+import {
+  formatShopBaseSearchText,
+  formatUserRecommendationSearchText,
+  SOURCE_APP_META_KEYS,
+} from '../lib/sheet-normalize.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const DEFAULT_SOURCE = resolve(HERE, '../source/sheet-data.json')
@@ -33,33 +38,8 @@ const REPLACE_SOURCE_TABLES = [
   'tips', 'actions', 'likes_entries', 'about_notes',
 ]
 
-const SOURCE_APP_META_KEYS = [
-  'title',
-  'doc_id',
-  'doc_url',
-  'exported_at',
-  'imported_at',
-  'source_file',
-  'schema_version',
-  'summary_note',
-  'quality_json',
-]
-
 function nowIso() {
   return new Date().toISOString()
-}
-
-function normalizeText(value) {
-  return String(value ?? '').normalize('NFKC').toLowerCase()
-}
-
-function jsonArray(value) {
-  try {
-    const parsed = JSON.parse(value ?? '[]')
-    return Array.isArray(parsed) ? parsed.filter((entry) => typeof entry === 'string' && entry.trim()) : []
-  } catch {
-    return []
-  }
 }
 
 function quoted(identifier) {
@@ -70,34 +50,6 @@ function insertRow(db, table, row) {
   const columns = Object.keys(row)
   const sql = `INSERT INTO ${quoted(table)} (${columns.map(quoted).join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`
   db.prepare(sql).run(...columns.map((column) => row[column]))
-}
-
-function recommendationSearchText(row, category = null) {
-  const dishTerms = []
-  for (const term of [String(row.item ?? '').trim(), String(row.dishes ?? '').trim()]) {
-    if (term && !dishTerms.includes(term)) dishTerms.push(term)
-  }
-  const categoryLabel = category ? (CATEGORY_INFO[category]?.label ?? '') : ''
-  return normalizeText([
-    ...dishTerms,
-    row.price,
-    row.recommender_name,
-    categoryLabel,
-    ...jsonArray(row.notes),
-    ...jsonArray(row.good_notes),
-    ...jsonArray(row.bad_notes),
-    ...jsonArray(row.extra_notes),
-  ].filter(Boolean).join(' | '))
-}
-
-function shopBaseSearchText(shop) {
-  const categoryLabel = shop.category ? (CATEGORY_INFO[shop.category]?.label ?? '') : ''
-  return normalizeText([
-    shop.name,
-    shop.district,
-    shop.address,
-    categoryLabel,
-  ].filter(Boolean).join(' | '))
 }
 
 function checkMassHideGuard(runtime, shadowRecIds, { force = false, maxHideRatio = 0.2, minHideThreshold = 20 } = {}) {
@@ -124,8 +76,9 @@ function syncSource(runtime, shadow, { sourcePath, force = false, maxHideRatio =
 
   runtime.exec('BEGIN IMMEDIATE')
   try {
-    // Sync source-owned app_meta keys: upsert present keys and delete removed
-    // source-owned keys (e.g. cleared summary_note) while keeping custom keys.
+    // Sync source-owned app_meta keys: upsert incoming keys and remove any
+    // source-owned key (e.g. cleared summary_note) that disappeared from source,
+    // while keeping runtime-only keys (`last_sync_*`, etc.) intact.
     const incomingMeta = shadow.prepare('SELECT key, value FROM app_meta').all()
     const incomingMetaKeys = new Set(incomingMeta.map((row) => row.key))
     const upsertMeta = runtime.prepare('INSERT OR REPLACE INTO app_meta(key, value) VALUES (?, ?)')
@@ -139,6 +92,7 @@ function syncSource(runtime, shadow, { sourcePath, force = false, maxHideRatio =
       }
     }
 
+    // Reference tables are a pure projection of the source snapshot.
     for (const table of REPLACE_SOURCE_TABLES) {
       runtime.exec(`DELETE FROM ${quoted(table)}`)
       const rows = shadow.prepare(`SELECT * FROM ${quoted(table)}`).all()
@@ -152,9 +106,10 @@ function syncSource(runtime, shadow, { sourcePath, force = false, maxHideRatio =
     }
     const now = nowIso()
 
-    // Insert/update non-merged shops FIRST, then BRAND_ALIASES `status='merged'`
-    // stubs so FK `merged_into -> shops(id)` is satisfied. Resurrect previously
-    // hidden source shops when they reappear, while preserving `status='merged'`.
+    // Canonical source shops: insert/update non-merged shops FIRST, then
+    // BRAND_ALIASES `status='merged'` stubs so FK `merged_into -> shops(id)` is
+    // always satisfied. Resurrect previously hidden shops back to `excluded.status`
+    // (`active`), while NEVER overwriting an existing `status = 'merged'` shop.
     const shadowShops = shadow.prepare('SELECT * FROM shops').all()
     const orderedShadowShops = [
       ...shadowShops.filter((row) => row.status !== 'merged'),
@@ -280,8 +235,8 @@ function syncSource(runtime, shadow, { sourcePath, force = false, maxHideRatio =
       }
     }
 
-    // Hide disappeared source shops with zero remaining published recs/reports;
-    // rebuild search_text for disappeared source shops still kept alive by user recs.
+    // Hide disappeared source shops that have zero remaining published
+    // recommendations and zero remaining published reports.
     const hasPublishedRec = runtime.prepare(
       "SELECT 1 FROM recommendations WHERE shop_id = ? AND status = 'published' LIMIT 1",
     )
@@ -309,16 +264,17 @@ function syncSource(runtime, shadow, { sourcePath, force = false, maxHideRatio =
         stats.shops.hidden += 1
       } else if (stillHasRec) {
         const extras = userRecs.all(shop.id)
-          .map((rec) => recommendationSearchText(rec, shop.category))
+          .map((rec) => formatUserRecommendationSearchText(rec, shop.category))
           .filter(Boolean)
-        const rebuilt = [shopBaseSearchText(shop), ...extras].filter(Boolean).join(' | ')
+        const rebuilt = [formatShopBaseSearchText(shop), ...extras].filter(Boolean).join(' | ')
         updateSearch.run(rebuilt, shop.id)
       }
     }
 
+    // Re-append user recommendation search terms using the unified formatter.
     for (const row of shadowShops) {
       const extras = userRecs.all(row.id)
-        .map((rec) => recommendationSearchText(rec, row.category))
+        .map((rec) => formatUserRecommendationSearchText(rec, row.category))
         .filter(Boolean)
       if (extras.length === 0) continue
       const base = row.search_text || ''
@@ -341,6 +297,7 @@ function syncSource(runtime, shadow, { sourcePath, force = false, maxHideRatio =
  *   backup?: boolean,
  *   backupDir?: string,
  *   keepDays?: number,
+ *   ifChanged?: boolean,
  *   force?: boolean,
  *   maxHideRatio?: number,
  *   minHideThreshold?: number,
@@ -350,6 +307,7 @@ function syncSource(runtime, shadow, { sourcePath, force = false, maxHideRatio =
 export function importSourceDatabase(options = {}) {
   const sourcePath = resolve(options.sourcePath ?? DEFAULT_SOURCE)
   const dbPath = resolve(options.dbPath ?? process.env.SZMS_DB_PATH ?? DEFAULT_DB)
+  const ifChanged = Boolean(options.ifChanged)
   if (!existsSync(sourcePath)) {
     throw new Error(`源快照不存在：${sourcePath}。请先运行 pnpm fetch:sheet。`)
   }
@@ -362,11 +320,36 @@ export function importSourceDatabase(options = {}) {
   let shadow = null
   let runtime = null
   try {
-    buildV2Database({
+    const built = buildV2Database({
       sourcePath,
       dbPath: shadowPath,
       allowMissingTabs: options.allowMissingTabs,
     })
+    const contentHash = built.contentHash
+
+    // Read existing runtime content hash read-only before deciding whether to
+    // take a backup or open a write transaction.
+    let previousHash = null
+    const reader = new DatabaseSync(dbPath, { readOnly: true })
+    try {
+      reader.exec('PRAGMA busy_timeout = 10000')
+      previousHash = reader.prepare("SELECT value FROM app_meta WHERE key = 'source_content_hash'").get()?.value ?? null
+    } finally {
+      reader.close()
+    }
+
+    if (ifChanged && previousHash && previousHash === contentHash) {
+      return {
+        changed: false,
+        skipped: true,
+        contentHash,
+        shops: { inserted: 0, updated: 0, resurrected: 0, hidden: 0 },
+        recommendations: { inserted: 0, updated: 0, hidden: 0 },
+        reports: { inserted: 0, updated: 0, hidden: 0 },
+        sourceReviews: { extracted: 0 },
+        backup: null,
+      }
+    }
 
     // Run mass-hide guard read-only BEFORE taking a backup so an aborted run
     // never wastes disk or prunes older backups.
@@ -403,7 +386,13 @@ export function importSourceDatabase(options = {}) {
       maxHideRatio: options.maxHideRatio ?? 0.2,
       minHideThreshold: options.minHideThreshold ?? 20,
     })
-    return { ...stats, backup: backup?.path ?? null }
+    return {
+      changed: previousHash !== contentHash,
+      skipped: false,
+      contentHash,
+      ...stats,
+      backup: backup?.path ?? null,
+    }
   } finally {
     try { runtime?.close() } catch { /* ignore */ }
     try { shadow?.close() } catch { /* ignore */ }
@@ -418,12 +407,18 @@ if (invokedDirectly) {
     sourcePath: parseFlag(argv, '--source', process.env.SZMS_SOURCE_PATH ?? DEFAULT_SOURCE),
     dbPath: parseFlag(argv, '--db', process.env.SZMS_DB_PATH ?? DEFAULT_DB),
     backup: !hasFlag(argv, '--no-backup'),
+    ifChanged: hasFlag(argv, '--if-changed'),
     force: hasFlag(argv, '--force'),
   })
-  console.log('源数据增量同步完成（社区/用户数据保留）')
-  console.log(`  店铺：新增 ${result.shops.inserted} / 更新 ${result.shops.updated} / 复活 ${result.shops.resurrected} / 隐藏 ${result.shops.hidden}`)
-  console.log(`  推荐：新增 ${result.recommendations.inserted} / 更新 ${result.recommendations.updated} / 隐藏 ${result.recommendations.hidden}`)
-  console.log(`  避雷：新增 ${result.reports.inserted} / 更新 ${result.reports.updated} / 隐藏 ${result.reports.hidden}`)
-  console.log(`  原表追评：提取 ${result.sourceReviews?.extracted ?? 0} 条`)
-  if (result.backup) console.log(`  导入前备份：${result.backup}`)
+  if (result.skipped) {
+    console.log(`源数据未变化（source_content_hash=${result.contentHash}），已跳过备份与写库`)
+  } else {
+    console.log('源数据增量同步完成（社区/用户/游客数据保留）')
+    console.log(`  contentHash=${result.contentHash}`)
+    console.log(`  店铺：新增 ${result.shops.inserted} / 更新 ${result.shops.updated} / 复活 ${result.shops.resurrected} / 隐藏 ${result.shops.hidden}`)
+    console.log(`  推荐：新增 ${result.recommendations.inserted} / 更新 ${result.recommendations.updated} / 隐藏 ${result.recommendations.hidden}`)
+    console.log(`  避雷：新增 ${result.reports.inserted} / 更新 ${result.reports.updated} / 隐藏 ${result.reports.hidden}`)
+    console.log(`  原表追评：提取 ${result.sourceReviews?.extracted ?? 0} 条`)
+    if (result.backup) console.log(`  导入前备份：${result.backup}`)
+  }
 }

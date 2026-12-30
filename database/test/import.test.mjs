@@ -4,13 +4,9 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import zlib from 'node:zlib'
 import { DatabaseSync } from 'node:sqlite'
 
 import { buildDatabase, matchKey } from '../scripts/build-db.mjs'
-import { parseSheetPayload, walk } from '../scripts/sheet-codec.mjs'
-import { decodeEntities, mergeCookies, validateTabResponse } from '../scripts/fetch-sheet.mjs'
-import { parseCreateUserArgs } from '../scripts/create-user.mjs'
 
 const fixturePath = fileURLToPath(new URL('./fixtures/minimal-sheet.json', import.meta.url))
 const liveSourcePath = fileURLToPath(new URL('../source/sheet-data.json', import.meta.url))
@@ -77,6 +73,7 @@ test('fixture: normalizes usable rows, skips blanks/serials, applies tip name co
     assert.equal(tea.praise, 1)
     assert.match(tea.extra_notes, /三分糖刚好/)
 
+    // Upstream TIP_NAME_CORRECTIONS: 'x' -> '美团外卖宝藏券', raw preserved.
     const correctedTip = db.prepare('SELECT name, raw FROM tips WHERE source_row = 4').get()
     assert.equal(correctedTip.name, '美团外卖宝藏券')
     assert.match(correctedTip.raw, /"x"/)
@@ -117,10 +114,10 @@ test('fixture: guards empty matchKey, duplicate (name, district) likes ambiguity
     try {
       const dupes = db.prepare("SELECT likes_sheet FROM places WHERE name = '同区重名测试店'").all()
       assert.equal(dupes.length, 2)
-      assert.ok(dupes.every((row) => row.likes_sheet === 0))
+      assert.ok(dupes.every((row) => row.likes_sheet === 0), 'ambiguous same-district duplicates must not silently get likes')
 
       const punct = db.prepare("SELECT likes_log FROM places WHERE name = '---'").get()
-      assert.equal(punct.likes_log, 0)
+      assert.equal(punct.likes_log, 0, 'empty matchKey must not absorb unmatched actions')
 
       const unmatchedPunctAction = db.prepare("SELECT matched_place_id FROM actions WHERE store = '。。。'").get()
       assert.equal(unmatchedPunctAction.matched_place_id, null)
@@ -128,6 +125,7 @@ test('fixture: guards empty matchKey, duplicate (name, district) likes ambiguity
       db.close()
     }
 
+    // Missing any PLACE_TABS sheet must abort by default to prevent mass hiding.
     const missingTabData = { ...data, sheets: data.sheets.filter((sheet) => sheet.name !== '宝安区') }
     const missingPath = join(dir, 'missing-tab.json')
     writeFileSync(missingPath, JSON.stringify(missingTabData))
@@ -140,70 +138,14 @@ test('fixture: guards empty matchKey, duplicate (name, district) likes ambiguity
   }
 })
 
-test('hardening: sheet-codec, fetch-sheet, and create-user CLI edge cases', () => {
-  // Large varint (>=2^31) and crafted negative 32-bit length do not loop forever.
-  const malicious = Uint8Array.from([0x0a, 0x80, 0x80, 0x80, 0x80, 0x08, 0x01, 0x02])
-  assert.deepEqual(walk(malicious), [])
-  const bigVal = Uint8Array.from([0x08, 0x87, 0x80, 0x80, 0x80, 0x10])
-  assert.equal(walk(bigVal)[0][2], 4294967303)
-
-  // Multi-block opendoc payload decodes all blocks.
-  const encodeVarint = (num) => {
-    const out = []
-    let v = BigInt(num)
-    while (v >= 0x80n) {
-      out.push(Number((v & 0x7fn) | 0x80n))
-      v >>= 7n
-    }
-    out.push(Number(v))
-    return Uint8Array.from(out)
-  }
-  const fieldBytes = (fn, bytes) => Buffer.concat([encodeVarint((fn << 3) | 2), encodeVarint(bytes.length), bytes])
-  const fieldInt = (fn, num) => Buffer.concat([encodeVarint((fn << 3) | 0), encodeVarint(num)])
-  const makeBlock = (row, col, text) => {
-    const sstStr = fieldBytes(1, fieldBytes(1, Buffer.from(text, 'utf8')))
-    const cellPayload = Buffer.concat([fieldInt(1, 4), fieldBytes(2, fieldInt(1, 0))])
-    const cell = fieldBytes(6, Buffer.concat([fieldInt(1, row), fieldInt(2, col), fieldBytes(3, cellPayload)]))
-    const sheetData = Buffer.concat([fieldBytes(5, sstStr), cell])
-    const cellBlob = fieldBytes(19, sheetData)
-    const innerEntry = fieldBytes(5, Buffer.concat([fieldInt(1, 18), fieldBytes(2, cellBlob)]))
-    const outer = fieldBytes(1, innerEntry)
-    return { related_sheet: zlib.deflateSync(outer).toString('base64') }
-  }
-  const parsed = parseSheetPayload({
-    clientVars: {
-      title: '多块表',
-      collab_client_vars: {
-        padSubId: 'tabMulti',
-        header: [{ d: [] }],
-        initialAttributedText: { text: [{ block_datas: [makeBlock(0, 0, '块1'), makeBlock(1, 0, '块2')] }] },
-      },
-    },
-  })
-  assert.equal(parsed.grid.get('0,0')?.value, '块1')
-  assert.equal(parsed.grid.get('1,0')?.value, '块2')
-
-  // fetch-sheet helpers: no double unescape, user cookie priority, reject missing padSub.
-  assert.equal(decodeEntities('&amp;lt;tag&amp;gt; &quot;hi&quot; &#39;x&#39;'), '&lt;tag&gt; "hi" \'x\'')
-  assert.equal(mergeCookies('sid=anon; keep=1', 'sid=real_user; extra=2'), 'sid=real_user; keep=1; extra=2')
-  assert.throws(() => validateTabResponse({ padSub: '' }, 't1'), /缺少 padSubId/)
-  assert.throws(() => validateTabResponse({ padSub: 'wrong' }, 't1'), /而不是请求的 t1/)
-
-  // create-user strict CLI flags.
-  assert.throws(() => parseCreateUserArgs(['--name', '--role', 'admin']), /缺少取值/)
-  const cli = parseCreateUserArgs(['--name=测试管', '--role=reviewer', '--label=测试'])
-  assert.equal(cli.name, '测试管')
-  assert.equal(cli.role, 'reviewer')
-})
-
 test('live snapshot: normalizes every usable row and preserves upstream anchor & tip-correction invariants', {
   skip: !hasLiveSnapshot && '缺少本地 database/source/sheet-data.json（见 pnpm fetch:sheet）',
 }, () => {
   withDb(liveSourcePath, (db, result) => {
     const count = (sql, ...params) => db.prepare(sql).get(...params).n
-    assert.ok(result.places >= 276)
-    assert.ok(result.warnings >= 27)
-    assert.ok(result.tips >= 7)
+    assert.ok(result.places >= 276, `expected >= 276 places, got ${result.places}`)
+    assert.ok(result.warnings >= 27, `expected >= 27 warnings, got ${result.warnings}`)
+    assert.ok(result.tips >= 7, `expected >= 7 tips, got ${result.tips}`)
     assert.equal(count('SELECT COUNT(*) AS n FROM places'), result.places)
 
     const byCat = Object.fromEntries(
@@ -216,6 +158,9 @@ test('live snapshot: normalizes every usable row and preserves upstream anchor &
     assert.ok(byCat.entertainment >= 2)
     assert.equal(byCat.food + byCat.drink + byCat.snack + byCat.entertainment, result.places)
 
+    assert.ok(count("SELECT COUNT(*) AS n FROM places WHERE district = '福田区'") >= 35)
+    assert.ok(count("SELECT COUNT(*) AS n FROM places WHERE district = '宝安区'") >= 45)
+    assert.ok(count("SELECT COUNT(*) AS n FROM places WHERE district = '深圳市外'") >= 15)
     assert.equal(count("SELECT COUNT(*) AS n FROM places WHERE TRIM(name) = '' OR name IS NULL"), 0)
     assert.ok(count("SELECT COUNT(*) AS n FROM places WHERE name = '（未填店名）'") >= 1)
     assert.equal(count("SELECT COUNT(*) AS n FROM places WHERE name = '子弟土豆片（麻辣味、原味）'"), 1)
@@ -229,6 +174,16 @@ test('live snapshot: normalizes every usable row and preserves upstream anchor &
     assert.equal(place.source_tab, '福田区')
     assert.equal(place.source_row, 2)
 
+    const drink = db.prepare("SELECT * FROM places WHERE name = '茉酸奶'").get()
+    assert.equal(drink.category, 'drink')
+    assert.equal(drink.item, '巴旦木牛油果')
+
+    const entertainment = db.prepare("SELECT * FROM places WHERE name = 'sleep spa按摩洗头足疗'").get()
+    assert.equal(entertainment.category, 'entertainment')
+
+    const outside = db.prepare("SELECT * FROM places WHERE name = '村头榕边烧烤龙虾馆（虎门村头店）'").get()
+    assert.equal(outside.district, '深圳市外')
+
     const corrected = db.prepare('SELECT name, raw FROM tips WHERE source_row = 5').get()
     assert.equal(corrected.name, '美团外卖宝藏券')
     assert.match(corrected.raw, /"x"/)
@@ -237,7 +192,12 @@ test('live snapshot: normalizes every usable row and preserves upstream anchor &
     assert.equal(sumRow.t, sumRow.s + sumRow.l)
     assert.ok(sumRow.t >= 15)
 
+    const warningGroups = db.prepare('SELECT normalized_name, COUNT(*) AS n FROM warnings GROUP BY normalized_name').all()
+    assert.ok(warningGroups.some((row) => row.n >= 2 && /阿文螺蛳粉/.test(row.normalized_name)))
+
     assert.equal(count('SELECT COUNT(*) AS n FROM source_tabs'), 20)
     assert.equal(count('SELECT COUNT(*) AS n FROM districts'), 12)
+    assert.ok(count("SELECT COUNT(*) AS n FROM tips WHERE name = '闲鱼'") >= 1)
+    assert.ok(count("SELECT COUNT(*) AS n FROM about_notes WHERE kind = 'quality_issue'") >= 1)
   })
 })

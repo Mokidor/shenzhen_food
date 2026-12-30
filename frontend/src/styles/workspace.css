@@ -304,6 +304,55 @@
   color: var(--ui-danger);
 }
 
+.ws-status--sync-synced {
+  background: color-mix(in srgb, var(--ui-success) 14%, transparent);
+  color: var(--ui-success);
+}
+
+.ws-status--sync-unchanged {
+  background: color-mix(in srgb, var(--ui-text) 8%, var(--ui-bg));
+  color: var(--ui-text-dim);
+}
+
+.ws-status--sync-running {
+  background: color-mix(in srgb, var(--ui-warn) 14%, transparent);
+  color: var(--ui-warn);
+}
+
+.ws-status--sync-error {
+  background: color-mix(in srgb, var(--ui-danger) 12%, transparent);
+  color: var(--ui-danger);
+}
+
+.ws-sync-panel {
+  margin-top: 14px;
+  padding: 14px 16px;
+  border: 1px solid var(--ui-line);
+  border-radius: var(--ui-radius-m);
+  background: color-mix(in srgb, var(--ui-text) 1.5%, var(--ui-surface));
+}
+
+.ws-sync-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin-bottom: 12px;
+}
+
+.ws-sync-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.ws-sync-feedback {
+  margin-top: 10px;
+}
+
 .ws-role--admin {
   background: color-mix(in srgb, var(--ui-brand) 13%, transparent);
   color: var(--ui-brand);

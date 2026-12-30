@@ -1,7 +1,7 @@
 {
   // Cloudflare Workers + Static Assets + D1 + optional R2 configuration.
   // Note: Cloudflare's object storage service is R2 (there is no "S2" product).
-  // See docs/CLOUDFLARE.md for D1/R2 creation, migration, and Pages setup.
+  // See docs/CLOUDFLARE.md for D1/R2 creation, migration, auto-sync, and Pages setup.
   "name": "shenzhen-fenjue",
   "main": "worker/index.mjs",
   "compatibility_date": "2026-01-01",
@@ -33,13 +33,20 @@
     }
   ],
 
-  // Daily 03:00 UTC (11:00 CST) logical JSON backup from D1 into private R2.
+  // Default Cron runs daily 03:00 UTC (11:00 CST) logical JSON backup from D1 into private R2.
+  // For automatic Tencent Docs sync:
+  // - On Cloudflare Workers Free tier (10ms CPU limit), use `.github/workflows/sync-sheet.yml`
+  //   instead of Worker Cron (normalizing 20 tabs requires ~70ms+ CPU).
+  // - On Workers Paid plans (if NOT using GitHub Actions), you may add "0 */6 * * *" here and
+  //   set SZMS_AUTO_SYNC = "1". Do NOT enable both Worker Cron and GH Actions simultaneously.
   "triggers": {
     "crons": ["0 3 * * *"]
   },
 
   "vars": {
     "SZMS_BACKUP_KEEP_DAYS": "30",
-    "SZMS_MAP_CACHE_TTL_SECONDS": "2592000"
+    "SZMS_MAP_CACHE_TTL_SECONDS": "2592000",
+    "SZMS_AUTO_SYNC": "0",
+    "SZMS_SYNC_DOC_ID": "DR1h3c3drWVZIUkN3"
   }
 }

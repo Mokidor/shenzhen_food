@@ -1,36 +1,31 @@
 /**
  * Shared validation, normalization, SQL templates, and row mappers for both
  * the async D1/Node community store and the legacy sync Node community store
- * on the 23-table v2 schema.
+ * (aligned with upstream d038e1e + guest recommendation votes + shop check-ins).
  *
  * Zero node:* imports — safe for Cloudflare Workers and Pages Functions.
  */
+import {
+  CATEGORY_INFO,
+  formatShopBaseSearchText,
+  formatUserRecommendationSearchText,
+  matchKey,
+  searchKey,
+} from '../../database/lib/sheet-normalize.mjs'
+
+export { formatShopBaseSearchText, formatUserRecommendationSearchText, matchKey, searchKey }
 
 export const ROLES = new Set(['member', 'reviewer', 'admin'])
 export const WECHAT_CHANNELS = new Set(['service_account', 'website_app'])
 export const CATEGORIES = new Set(['food', 'drink', 'snack', 'entertainment'])
-export const CATEGORY_LABELS = Object.freeze({
-  food: '美食',
-  drink: '饮品 甜品',
-  snack: '零食饮料',
-  entertainment: '休闲娱乐',
-})
+export const CATEGORY_LABELS = Object.freeze(
+  Object.fromEntries(Object.entries(CATEGORY_INFO).map(([k, v]) => [k, v.label])),
+)
 export const REPORT_TARGETS = new Set(['shop', 'brand', 'area'])
 export const SESSION_DAYS = 30
 
 export function nowIso() {
   return new Date().toISOString()
-}
-
-export function matchKey(value) {
-  return String(value ?? '')
-    .normalize('NFKC')
-    .toLowerCase()
-    .replace(/[\s·•.,，。;；:：'"“”‘’()（）[\]【】\-_—/\\]/g, '')
-}
-
-export function searchKey(value) {
-  return String(value ?? '').normalize('NFKC').toLowerCase()
 }
 
 export function normalizeText(value) {
@@ -212,33 +207,18 @@ export function feedbackCountForRecommendation(rec) {
 }
 
 export function searchTextForRecommendation(rec, { recommenderName = '', category = '' } = {}) {
-  const dishTerms = []
-  for (const term of [rec.extra, rec.item, rec.dishes]) {
-    const t = String(term ?? '').trim()
-    if (t && !dishTerms.includes(t)) dishTerms.push(t)
-  }
-  const categoryLabel = category ? (CATEGORY_LABELS[category] ?? '') : ''
-  return searchKey([
-    ...dishTerms,
-    rec.price,
-    recommenderName,
-    categoryLabel,
-    ...rec.notes,
-    ...rec.goodNotes,
-    ...rec.badNotes,
-    ...rec.extraNotes,
-  ].filter(Boolean).join(' | '))
+  return formatUserRecommendationSearchText(
+    { ...rec, recommenderName },
+    category || null,
+  )
 }
 
 export function searchTextForNewShop(shop, rec, { recommenderName = '' } = {}) {
-  const categoryLabel = shop.category ? (CATEGORY_LABELS[shop.category] ?? '') : ''
-  const base = searchKey([
-    shop.name,
-    shop.district,
-    shop.address,
-    categoryLabel,
-  ].filter(Boolean).join(' | '))
-  const extra = searchTextForRecommendation(rec, { recommenderName, category: shop.category })
+  const base = formatShopBaseSearchText(shop)
+  const extra = formatUserRecommendationSearchText(
+    { ...rec, recommenderName },
+    shop.category,
+  )
   return [base, extra].filter(Boolean).join(' | ')
 }
 

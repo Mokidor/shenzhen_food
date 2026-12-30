@@ -12,6 +12,7 @@ import { buildCenteredMapLink, buildMapLink, hasExplicitMapLink } from '../../fr
 import { mintSignedGuestToken, randomBase64Url, verifySignedGuestToken } from './crypto.mjs'
 import { createRateLimiter, extractClientIp, verifyTurnstileToken } from './rate-limit.mjs'
 import { createR2Backup, getR2Backup, listR2Backups } from './r2-backup.mjs'
+import { getSyncStatus, syncSheetToDatabase } from './sheet-sync.mjs'
 
 export const SESSION_COOKIE = 'szms_session'
 export const OAUTH_STATE_COOKIE = 'szms_oauth_state'
@@ -20,6 +21,7 @@ export const OAUTH_STATE_SECONDS = 10 * 60
 export const SESSION_MAX_AGE_SECONDS = 30 * 24 * 60 * 60
 export const GUEST_MAX_AGE_SECONDS = 365 * 24 * 60 * 60
 export const MAX_JSON_BYTES = 64 * 1024
+export const MAX_ADMIN_SYNC_JSON_BYTES = 4 * 1024 * 1024
 
 export const DEFAULT_GUEST_MINT_LIMIT = 3
 export const DEFAULT_GUEST_MINT_WINDOW_MS = 10 * 60 * 1000
@@ -291,6 +293,8 @@ export function createFetchHandler({
   r2 = null,
   backupAdapter = null,
   backupKeepDays = 30,
+  syncAdapter = null,
+  syncConfig = null,
   guestSecret = '',
   rateLimiter = createRateLimiter(),
   guestRateLimits = null,
@@ -560,6 +564,23 @@ export function createFetchHandler({
       return jsonResponse(200, { reviews: await community.listAdminReviews() }, { headOnly })
     }
 
+    if (pathname === '/api/admin/sync') {
+      await requireUser(request, ['admin'])
+      const targetAdapter = syncAdapter ?? backupAdapter
+      if (!targetAdapter) {
+        throw apiError(503, 'sync_not_configured', '当前环境未配置自动同步适配器')
+      }
+      const status = await getSyncStatus(targetAdapter, {
+        r2,
+        docId: syncConfig?.docId,
+        autoSyncEnabled: Boolean(syncConfig?.autoSyncEnabled),
+        intervalHours: syncConfig?.intervalHours ?? null,
+        cookieConfigured: Boolean(syncConfig?.cookie),
+        lockKey: syncConfig?.lockKey ?? 'default',
+      })
+      return jsonResponse(200, status, { headOnly })
+    }
+
     if (pathname === '/api/admin/backups') {
       await requireUser(request, ['admin'])
       if (!r2) {
@@ -818,6 +839,32 @@ export function createFetchHandler({
       }
       const backup = await createR2Backup(backupAdapter, r2, { keepDays: backupKeepDays })
       return jsonResponse(201, { backup })
+    }
+
+    if (pathname === '/api/admin/sync') {
+      await requireUser(request, ['admin'])
+      if (!syncAdapter) {
+        throw apiError(503, 'sync_not_configured', '当前环境未配置可写同步数据库')
+      }
+      const body = await readJsonBody(request, { maxBytes: MAX_ADMIN_SYNC_JSON_BYTES, optional: true })
+      const snapshot = body.snapshot && typeof body.snapshot === 'object' && !Array.isArray(body.snapshot)
+        ? body.snapshot
+        : null
+      if (body.snapshot !== undefined && body.snapshot !== null && !snapshot) {
+        throw apiError(400, 'invalid_payload', 'snapshot 必须是 JSON 对象')
+      }
+      const result = await syncSheetToDatabase(syncAdapter, {
+        docId: typeof body.docId === 'string' && body.docId.trim() ? body.docId.trim() : syncConfig?.docId,
+        cookie: syncConfig?.cookie ?? '',
+        snapshot,
+        force: Boolean(body.force),
+        fetchImpl: syncConfig?.fetchImpl ?? globalThis.fetch,
+        r2,
+        lockKey: syncConfig?.lockKey ?? 'default',
+        ...(syncConfig?.maxStatements !== undefined ? { maxStatements: syncConfig.maxStatements } : {}),
+        beforeWrite: syncConfig?.beforeWrite ?? null,
+      })
+      return jsonResponse(200, result)
     }
 
     if (pathname === '/api/auth/login') {

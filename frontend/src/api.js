@@ -92,4 +92,10 @@ export const api = {
     body: {},
   }),
   adminUpdateUserRole: (userId, role, options) => request(`/api/admin/users/${encodeURIComponent(userId)}/role`, { ...options, method: 'POST', body: { role } }),
+  adminSyncStatus: (options) => request('/api/admin/sync', options),
+  adminTriggerSync: (payload, options) => request('/api/admin/sync', {
+    ...options,
+    method: 'POST',
+    ...(payload !== undefined ? { body: payload } : {}),
+  }),
 }
