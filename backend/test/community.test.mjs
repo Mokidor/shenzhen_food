@@ -68,9 +68,9 @@ before(async () => {
 
   const store = createCommunityStore(dbPath)
   try {
-    const admin = store.createUserWithCode({ displayName: '管理员', role: 'admin', label: '测试管理员' })
-    const reviewer = store.createUserWithCode({ displayName: '审核员', role: 'reviewer', label: '测试审核员' })
-    const member = store.createUserWithCode({ displayName: '投稿人', role: 'member', label: '测试成员' })
+    const admin = await store.createUserWithCode({ displayName: '管理员', role: 'admin', label: '测试管理员' })
+    const reviewer = await store.createUserWithCode({ displayName: '审核员', role: 'reviewer', label: '测试审核员' })
+    const member = await store.createUserWithCode({ displayName: '投稿人', role: 'member', label: '测试成员' })
     adminCode = admin.inviteCode
     reviewerCode = reviewer.inviteCode
     memberCode = member.inviteCode

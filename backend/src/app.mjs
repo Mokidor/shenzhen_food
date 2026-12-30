@@ -31,19 +31,6 @@ export const DEFAULT_GUEST_MINT_WINDOW_MS = 10 * 60 * 1000
 export const DEFAULT_GUEST_WRITE_LIMIT = 20
 export const DEFAULT_GUEST_WRITE_WINDOW_MS = 60 * 1000
 
-export function hasViewerCookieHeader(cookieHeader) {
-  if (!cookieHeader) return false
-  for (const part of String(cookieHeader).split(';')) {
-    const idx = part.indexOf('=')
-    if (idx < 0) continue
-    const key = part.slice(0, idx).trim()
-    if ((key === SESSION_COOKIE || key === GUEST_COOKIE) && part.slice(idx + 1).trim()) {
-      return true
-    }
-  }
-  return false
-}
-
 export const SECURITY_HEADERS = Object.freeze({
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'strict-origin-when-cross-origin',
@@ -72,15 +59,96 @@ export const BLOCKED_STATIC_PATHS = new Set([
   '/assets/404.html',
 ])
 
+const PRIVATE_NO_STORE_HEADERS = Object.freeze({ 'Cache-Control': 'private, no-store', Vary: 'Cookie' })
+const STATIC_CATALOG_ROUTE_KIND = Object.freeze(Object.assign(Object.create(null), {
+  '/api/bootstrap': 'bootstrap',
+  '/api/meta': 'meta',
+  '/api/stats': 'stats',
+  '/api/tips': 'tips',
+  '/api/shop-options': 'shopOptions',
+}))
+
+export function parseNonNegativeInt(value, fallback) {
+  if (value === undefined || value === null || value === '') return fallback
+  const parsed = Number.parseInt(String(value), 10)
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback
+}
+
+export function decodePath(segment) {
+  try {
+    return decodeURIComponent(segment)
+  } catch {
+    return null
+  }
+}
+
+export function hasViewerCookieHeader(cookieHeader) {
+  if (!cookieHeader) return false
+  for (const part of String(cookieHeader).split(';')) {
+    const idx = part.indexOf('=')
+    if (idx < 0) continue
+    const key = part.slice(0, idx).trim()
+    if ((key === SESSION_COOKIE || key === GUEST_COOKIE) && part.slice(idx + 1).trim()) {
+      return true
+    }
+  }
+  return false
+}
+
 export function isBlockedStaticPath(pathname) {
-  const normalized = String(pathname ?? '').replace(/\/+/g, '/')
-  return BLOCKED_STATIC_PATHS.has(normalized)
+  return BLOCKED_STATIC_PATHS.has(String(pathname ?? '').replace(/\/+/g, '/'))
 }
 
 export function hasFileExtension(pathname) {
   const segment = String(pathname ?? '').split('/').pop() ?? ''
   const dot = segment.lastIndexOf('.')
   return dot > 0 && dot < segment.length - 1
+}
+
+/**
+ * Single source of truth for public cacheable catalog API routes shared across
+ * `app.mjs`, `cloudflare.mjs` (Edge Cache fast-path), and `server.mjs` (Node pre-compressed fast-path).
+ */
+export function matchPublicCatalogRoute(url) {
+  const pathname = url.pathname
+  const staticKind = STATIC_CATALOG_ROUTE_KIND[pathname]
+  if (staticKind) return { kind: staticKind, param: null }
+  if (pathname === '/api/warnings') return { kind: 'warnings', param: url.searchParams.get('q') ?? '' }
+  if (pathname === '/api/suggest') {
+    return { kind: 'suggest', param: { q: url.searchParams.get('q') ?? '', limit: url.searchParams.get('limit') ?? 6 } }
+  }
+  if (pathname === '/api/items') return { kind: 'items', param: Object.fromEntries(url.searchParams) }
+  if (pathname.startsWith('/api/items/')) {
+    const segment = pathname.slice('/api/items/'.length)
+    if (!segment || segment.includes('/')) return null
+    const decoded = decodePath(segment)
+    return decoded === null ? null : { kind: 'item', param: decoded }
+  }
+  return null
+}
+
+/**
+ * Shared Cloudflare Cache API lookup supporting `If-None-Match` (304) and `HEAD`
+ * while safely cancelling unread response bodies.
+ */
+export async function matchEdgeCacheResponse(edgeCache, urlHref, ifNoneMatch, headOnly) {
+  if (!edgeCache || typeof edgeCache.match !== 'function') return null
+  try {
+    const cached = await edgeCache.match(new Request(urlHref, { method: 'GET' }))
+    if (!cached) return null
+    const cachedEtag = cached.headers.get('etag')
+    if (matchesIfNoneMatch(ifNoneMatch, cachedEtag)) {
+      if (cached.body) { try { await cached.body.cancel() } catch { /* ignore */ } }
+      return new Response(null, { status: 304, headers: new Headers(cached.headers) })
+    }
+    if (headOnly) {
+      if (cached.body) { try { await cached.body.cancel() } catch { /* ignore */ } }
+      return new Response(null, { status: cached.status, headers: new Headers(cached.headers) })
+    }
+    return cached
+  } catch {
+    return null
+  }
 }
 
 function apiError(status, code, message, extra = null) {
@@ -93,12 +161,10 @@ function apiError(status, code, message, extra = null) {
   return error
 }
 
-function decodePath(segment) {
-  try {
-    return decodeURIComponent(segment)
-  } catch {
-    return null
-  }
+function requireDecodedParam(match, invalidMessage) {
+  const value = decodePath(match[1])
+  if (value === null) throw apiError(400, 'bad_request', invalidMessage)
+  return value
 }
 
 function parseCookies(request) {
@@ -108,8 +174,7 @@ function parseCookies(request) {
     const index = part.indexOf('=')
     if (index < 0) continue
     const key = part.slice(0, index).trim()
-    const value = part.slice(index + 1).trim()
-    if (key) cookies[key] = value
+    if (key) cookies[key] = part.slice(index + 1).trim()
   }
   return cookies
 }
@@ -120,13 +185,7 @@ function requestIsSecure(request, url) {
 }
 
 function buildCookieHeader(name, value, maxAgeSeconds, secure, path = '/') {
-  const parts = [
-    `${name}=${value}`,
-    `Path=${path}`,
-    'HttpOnly',
-    'SameSite=Lax',
-    `Max-Age=${maxAgeSeconds}`,
-  ]
+  const parts = [`${name}=${value}`, `Path=${path}`, 'HttpOnly', 'SameSite=Lax', `Max-Age=${maxAgeSeconds}`]
   if (maxAgeSeconds === 0) parts.push('Expires=Thu, 01 Jan 1970 00:00:00 GMT')
   if (secure) parts.push('Secure')
   return parts.join('; ')
@@ -136,8 +195,7 @@ function normalizeHost(hostHeader, protocol) {
   const raw = String(hostHeader ?? '').split(',')[0].trim().toLowerCase()
   if (!raw) return ''
   try {
-    const parsed = new URL(`${protocol === 'https:' ? 'https' : 'http'}://${raw}`)
-    return parsed.host.toLowerCase()
+    return new URL(`${protocol === 'https:' ? 'https' : 'http'}://${raw}`).host.toLowerCase()
   } catch {
     return ''
   }
@@ -148,28 +206,21 @@ function requireCsrf(request, url) {
     throw apiError(403, 'csrf_failed', '请求缺少同源校验标记')
   }
   const origin = request.headers.get('origin')
-  if (origin) {
-    let parsedOrigin = null
-    try {
-      parsedOrigin = new URL(origin)
-    } catch {
-      parsedOrigin = null
-    }
-    if (!parsedOrigin || (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:')) {
-      throw apiError(403, 'origin_mismatch', '请求来源不匹配')
-    }
-    const requestProto = requestIsSecure(request, url) ? 'https:' : 'http:'
-    const rawHost = request.headers.get('x-forwarded-host') || request.headers.get('host') || url.host
-    const expectedHost = normalizeHost(rawHost, requestProto)
-    if (!expectedHost || parsedOrigin.host.toLowerCase() !== expectedHost) {
-      throw apiError(403, 'origin_mismatch', '请求来源不匹配')
-    }
+  if (!origin) return
+  let parsedOrigin = null
+  try { parsedOrigin = new URL(origin) } catch { parsedOrigin = null }
+  if (!parsedOrigin || (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:')) {
+    throw apiError(403, 'origin_mismatch', '请求来源不匹配')
+  }
+  const requestProto = requestIsSecure(request, url) ? 'https:' : 'http:'
+  const expectedHost = normalizeHost(request.headers.get('x-forwarded-host') || request.headers.get('host') || url.host, requestProto)
+  if (!expectedHost || parsedOrigin.host.toLowerCase() !== expectedHost) {
+    throw apiError(403, 'origin_mismatch', '请求来源不匹配')
   }
 }
 
 async function readJsonBody(request, { maxBytes = MAX_JSON_BYTES, optional = false } = {}) {
-  const rawType = String(request.headers.get('content-type') ?? '')
-  const mediaType = rawType.split(';')[0].trim().toLowerCase()
+  const mediaType = String(request.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase()
   if (!mediaType) {
     if (optional) return {}
     throw apiError(415, 'unsupported_media_type', '请求体必须是 JSON')
@@ -210,11 +261,8 @@ async function readJsonBody(request, { maxBytes = MAX_JSON_BYTES, optional = fal
       offset += chunk.byteLength
     }
   } else {
-    const buf = new Uint8Array(await request.arrayBuffer())
-    if (buf.byteLength > maxBytes) {
-      throw apiError(413, 'payload_too_large', '请求体过大')
-    }
-    bytes = buf
+    bytes = new Uint8Array(await request.arrayBuffer())
+    if (bytes.byteLength > maxBytes) throw apiError(413, 'payload_too_large', '请求体过大')
   }
 
   if (bytes.byteLength === 0) return {}
@@ -231,62 +279,48 @@ async function readJsonBody(request, { maxBytes = MAX_JSON_BYTES, optional = fal
   return parsed
 }
 
+function applyHeaders(headers, extraHeaders) {
+  if (!extraHeaders) return headers
+  for (const [key, value] of Object.entries(extraHeaders)) {
+    if (Array.isArray(value)) {
+      for (const item of value) headers.append(key, item)
+    } else if (value !== undefined && value !== null) {
+      headers.set(key, value)
+    }
+  }
+  return headers
+}
+
 function jsonResponse(status, body, { headOnly = false, headers: extraHeaders = null } = {}) {
-  const payload = JSON.stringify(body)
-  const headers = new Headers({
+  const headers = applyHeaders(new Headers({
     ...SECURITY_HEADERS,
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
-  })
-  if (extraHeaders) {
-    for (const [key, value] of Object.entries(extraHeaders)) {
-      if (Array.isArray(value)) {
-        for (const item of value) headers.append(key, item)
-      } else if (value !== undefined && value !== null) {
-        headers.set(key, value)
-      }
-    }
-  }
-  return new Response(headOnly ? null : payload, { status, headers })
+  }), extraHeaders)
+  return new Response(headOnly ? null : JSON.stringify(body), { status, headers })
 }
 
 function textResponse(status, text, { headOnly = false, headers: extraHeaders = null } = {}) {
-  const headers = new Headers({
+  const headers = applyHeaders(new Headers({
     ...SECURITY_HEADERS,
     'Content-Type': 'text/plain; charset=utf-8',
-  })
-  if (extraHeaders) {
-    for (const [key, value] of Object.entries(extraHeaders)) {
-      if (value !== undefined && value !== null) headers.set(key, value)
-    }
-  }
+  }), extraHeaders)
   return new Response(headOnly ? null : text, { status, headers })
 }
 
 function redirectResponse(location, extraHeaders = null) {
-  const headers = new Headers({
+  const headers = applyHeaders(new Headers({
     ...SECURITY_HEADERS,
     Location: location,
     'Cache-Control': 'no-store',
-  })
-  if (extraHeaders) {
-    for (const [key, value] of Object.entries(extraHeaders)) {
-      if (Array.isArray(value)) {
-        for (const item of value) headers.append(key, item)
-      } else if (value !== undefined && value !== null) {
-        headers.set(key, value)
-      }
-    }
-  }
+  }), extraHeaders)
   return new Response(null, { status: 302, headers })
 }
 
 function sanitizeRedirectUrl(candidate, fallbackItem) {
   try {
     const parsed = new URL(String(candidate ?? ''))
-    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-      return parsed.href
-    }
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return parsed.href
   } catch {
     // Fall through to city-center fallback.
   }
@@ -330,18 +364,12 @@ export function createFetchHandler({
   const trackedEdgeKeys = edgeCacheKeys ?? new Set()
   const MAX_TRACKED_EDGE_KEYS = 512
   const CANONICAL_PURGE_PATHS = [
-    '/api/bootstrap',
-    '/api/meta',
-    '/api/stats',
-    '/api/tips',
-    '/api/warnings',
-    '/api/items',
-    '/api/shop-options',
+    '/api/bootstrap', '/api/meta', '/api/stats', '/api/tips',
+    '/api/warnings', '/api/items', '/api/shop-options',
   ]
 
   function trackEdgeKey(urlString) {
-    if (!urlString) return
-    if (trackedEdgeKeys.has(urlString)) return
+    if (!urlString || trackedEdgeKeys.has(urlString)) return
     if (trackedEdgeKeys.size >= MAX_TRACKED_EDGE_KEYS) {
       trackedEdgeKeys.delete(trackedEdgeKeys.values().next().value)
     }
@@ -358,11 +386,7 @@ export function createFetchHandler({
 
   async function notifyCatalogMutated(origin, ctx, extraPaths = []) {
     repository.invalidate?.()
-    try {
-      onCatalogMutated?.({ origin, extraPaths })
-    } catch {
-      // Ignore observer errors.
-    }
+    try { onCatalogMutated?.({ origin, extraPaths }) } catch { /* ignore observer errors */ }
     if (!edgeCache || typeof edgeCache.delete !== 'function') return
     const urls = new Set(trackedEdgeKeys)
     trackedEdgeKeys.clear()
@@ -376,54 +400,20 @@ export function createFetchHandler({
     for (const targetUrl of urls) {
       try {
         deletes.push(Promise.resolve(edgeCache.delete(new Request(targetUrl, { method: 'GET' }))).catch(() => false))
-      } catch {
-        // Ignore malformed URLs or cache errors.
-      }
+      } catch { /* ignore */ }
     }
     if (deletes.length === 0) return
     const all = Promise.allSettled(deletes)
-    if (!runBackground(ctx, all)) {
-      await all
-    }
-  }
-
-  function buildPublicHeaders(etag, cacheControl) {
-    return new Headers({
-      ...SECURITY_HEADERS,
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': cacheControl,
-      ETag: etag,
-      Vary: 'Accept-Encoding, Cookie',
-    })
+    if (!runBackground(ctx, all)) await all
   }
 
   async function servePublicCatalog(request, url, ctx, headOnly, kind, param = null) {
     const hasCookie = hasViewerCookieHeader(request.headers.get('cookie'))
     const ifNoneMatch = request.headers.get('if-none-match')
 
-    if (!hasCookie && edgeCache && typeof edgeCache.match === 'function') {
-      const cacheReq = new Request(url.href, { method: 'GET' })
-      try {
-        const cached = await edgeCache.match(cacheReq)
-        if (cached) {
-          const cachedEtag = cached.headers.get('etag')
-          if (matchesIfNoneMatch(ifNoneMatch, cachedEtag)) {
-            if (cached.body) {
-              try { await cached.body.cancel() } catch { /* ignore */ }
-            }
-            return new Response(null, { status: 304, headers: new Headers(cached.headers) })
-          }
-          if (headOnly) {
-            if (cached.body) {
-              try { await cached.body.cancel() } catch { /* ignore */ }
-            }
-            return new Response(null, { status: cached.status, headers: new Headers(cached.headers) })
-          }
-          return cached
-        }
-      } catch {
-        // Fall through to origin on cache API error.
-      }
+    if (!hasCookie) {
+      const edgeHit = await matchEdgeCacheResponse(edgeCache, url.href, ifNoneMatch, headOnly)
+      if (edgeHit) return edgeHit
     }
 
     const encoded = typeof repository.getEncodedPublic === 'function'
@@ -433,23 +423,25 @@ export function createFetchHandler({
       return jsonResponse(404, { error: { code: 'not_found', message: '找不到这条记录' } }, { headOnly })
     }
 
-    const cacheControl = hasCookie ? 'private, no-store' : publicCacheControl
-    const headers = buildPublicHeaders(encoded.etag, cacheControl)
+    const headers = new Headers({
+      ...SECURITY_HEADERS,
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': hasCookie ? 'private, no-store' : publicCacheControl,
+      ETag: encoded.etag,
+      Vary: 'Accept-Encoding, Cookie',
+    })
 
     if (!hasCookie && edgeCache && typeof edgeCache.put === 'function') {
       const cacheReq = new Request(url.href, { method: 'GET' })
       const cacheRes = new Response(encoded.bytes, { status: 200, headers: new Headers(headers) })
       trackEdgeKey(url.href)
       const putPromise = Promise.resolve(edgeCache.put(cacheReq, cacheRes)).catch(() => {})
-      if (!runBackground(ctx, putPromise)) {
-        await putPromise
-      }
+      if (!runBackground(ctx, putPromise)) await putPromise
     }
 
     if (matchesIfNoneMatch(ifNoneMatch, encoded.etag)) {
       return new Response(null, { status: 304, headers })
     }
-
     return new Response(headOnly ? null : encoded.bytes, { status: 200, headers })
   }
 
@@ -466,11 +458,8 @@ export function createFetchHandler({
   }
 
   function getClientIp(request) {
-    if (typeof resolveClientIp === 'function') {
-      const ip = resolveClientIp(request)
-      if (ip) return ip
-    }
-    return extractClientIp(request, { trustCfHeaders, trustForwardedFor })
+    const resolved = typeof resolveClientIp === 'function' ? resolveClientIp(request) : ''
+    return resolved || extractClientIp(request, { trustCfHeaders, trustForwardedFor })
   }
 
   const mintLimit = guestRateLimits?.mintLimit ?? DEFAULT_GUEST_MINT_LIMIT
@@ -486,8 +475,7 @@ export function createFetchHandler({
   function resolvePublicOrigin(request, url) {
     if (configuredPublicOrigin) return String(configuredPublicOrigin).replace(/\/+$/, '')
     const proto = requestIsSecure(request, url) ? 'https' : 'http'
-    const rawHost = request.headers.get('x-forwarded-host') || request.headers.get('host') || url.host
-    const host = normalizeHost(rawHost, `${proto}:`) || url.host
+    const host = normalizeHost(request.headers.get('x-forwarded-host') || request.headers.get('host') || url.host, `${proto}:`) || url.host
     return `${proto}://${host}`
   }
 
@@ -495,63 +483,31 @@ export function createFetchHandler({
     const cookies = parseCookies(request)
     const sessionToken = cookies[SESSION_COOKIE] || ''
     const user = sessionToken ? await community.getSessionUser(sessionToken) : null
-    if (user) {
-      return {
-        user,
-        sessionToken,
-        guestCookieValue: null,
-        viewer: { userId: user.id, guestHash: null },
-      }
-    }
+    if (user) return { user, sessionToken, guestCookieValue: null, viewer: { userId: user.id, guestHash: null } }
+
     const rawGuest = cookies[GUEST_COOKIE] || ''
     if (rawGuest) {
       const verified = await verifySignedGuestToken(rawGuest, resolveGuestSecret())
       if (verified.valid) {
-        return {
-          user: null,
-          sessionToken,
-          guestCookieValue: rawGuest,
-          viewer: { userId: null, guestHash: verified.guestHash },
-        }
+        return { user: null, sessionToken, guestCookieValue: rawGuest, viewer: { userId: null, guestHash: verified.guestHash } }
       }
     }
-    return {
-      user: null,
-      sessionToken,
-      guestCookieValue: null,
-      viewer: { userId: null, guestHash: null },
-    }
+    return { user: null, sessionToken, guestCookieValue: null, viewer: { userId: null, guestHash: null } }
   }
 
   async function requireUser(request, roles = []) {
     const { user } = await resolveRequestViewer(request)
     if (!user) throw apiError(401, 'unauthenticated', '请先登录')
-    if (roles.length > 0 && !roles.includes(user.role)) {
-      throw apiError(403, 'forbidden', '没有权限执行这个操作')
-    }
+    if (roles.length > 0 && !roles.includes(user.role)) throw apiError(403, 'forbidden', '没有权限执行这个操作')
     return user
   }
 
-  /**
-   * Resolve the actor for guest-enabled feedback endpoints (`/recommendations/:id/vote`
-   * and `/shops/:id/checkin`). Enforces per-IP sliding-window rate limits, HMAC-signed
-   * `szms_guest` verification, and optional Turnstile verification BEFORE any DB write.
-   */
   async function resolveFeedbackActor(request, body = null) {
     const context = await resolveRequestViewer(request)
-    if (context.user) {
-      return {
-        userId: context.user.id,
-        guestHash: null,
-        issuedGuestCookie: null,
-      }
-    }
+    if (context.user) return { userId: context.user.id, guestHash: null, issuedGuestCookie: null }
 
     const clientIp = getClientIp(request)
-    const writeCheck = rateLimiter.consume(`guest_write:${clientIp}`, {
-      limit: writeLimit,
-      windowMs: writeWindowMs,
-    })
+    const writeCheck = rateLimiter.consume(`guest_write:${clientIp}`, { limit: writeLimit, windowMs: writeWindowMs })
     if (!writeCheck.allowed) {
       throw apiError(429, 'rate_limited', '操作太频繁，请稍后再试', {
         headers: { 'Retry-After': String(writeCheck.retryAfterSeconds) },
@@ -559,32 +515,17 @@ export function createFetchHandler({
     }
 
     if (context.guestCookieValue && context.viewer.guestHash) {
-      return {
-        userId: null,
-        guestHash: context.viewer.guestHash,
-        issuedGuestCookie: null,
-      }
+      return { userId: null, guestHash: context.viewer.guestHash, issuedGuestCookie: null }
     }
 
     if (turnstileSecretKey) {
       const token = (typeof body?.turnstileToken === 'string' && body.turnstileToken)
-        || request.headers.get('x-turnstile-token')
-        || ''
-      const check = await verifyTurnstileToken({
-        secretKey: turnstileSecretKey,
-        token,
-        remoteIp: clientIp,
-        fetchImpl: turnstileFetchImpl,
-      })
-      if (!check.ok) {
-        throw apiError(403, check.code || 'turnstile_failed', check.message || '人机验证未通过')
-      }
+        || request.headers.get('x-turnstile-token') || ''
+      const check = await verifyTurnstileToken({ secretKey: turnstileSecretKey, token, remoteIp: clientIp, fetchImpl: turnstileFetchImpl })
+      if (!check.ok) throw apiError(403, check.code || 'turnstile_failed', check.message || '人机验证未通过')
     }
 
-    const mintCheck = rateLimiter.consume(`guest_mint:${clientIp}`, {
-      limit: mintLimit,
-      windowMs: mintWindowMs,
-    })
+    const mintCheck = rateLimiter.consume(`guest_mint:${clientIp}`, { limit: mintLimit, windowMs: mintWindowMs })
     if (!mintCheck.allowed) {
       throw apiError(429, 'rate_limited', '操作太频繁，请稍后再试', {
         headers: { 'Retry-After': String(mintCheck.retryAfterSeconds) },
@@ -592,12 +533,12 @@ export function createFetchHandler({
     }
 
     const minted = await mintSignedGuestToken(resolveGuestSecret())
-    return {
-      userId: null,
-      guestHash: minted.guestHash,
-      issuedGuestCookie: minted.cookieValue,
-    }
+    return { userId: null, guestHash: minted.guestHash, issuedGuestCookie: minted.cookieValue }
   }
+
+  const guestCookieHeaders = (actor, secure) => (actor.issuedGuestCookie
+    ? { 'Set-Cookie': buildCookieHeader(GUEST_COOKIE, actor.issuedGuestCookie, GUEST_MAX_AGE_SECONDS, secure) }
+    : null)
 
   async function handleWechatCallback(request, url) {
     const secure = requestIsSecure(request, url)
@@ -610,52 +551,32 @@ export function createFetchHandler({
     try {
       const state = url.searchParams.get('state') || ''
       const stateCookie = parseCookies(request)[OAUTH_STATE_COOKIE] || ''
-      if (!state || !stateCookie || state !== stateCookie) {
-        return redirectError('state_invalid')
-      }
+      if (!state || !stateCookie || state !== stateCookie) return redirectError('state_invalid')
       const oauth = await community.consumeOAuthState(state)
-      if (!oauth) {
-        return redirectError('state_invalid')
-      }
-      if (!wechat.channels()[oauth.channel]) {
-        return redirectError('wechat_not_configured')
-      }
+      if (!oauth) return redirectError('state_invalid')
+      if (!wechat.channels()[oauth.channel]) return redirectError('wechat_not_configured')
       if (oauth.mode === 'bind') {
         const { user: viewer } = await resolveRequestViewer(request)
-        if (!viewer || viewer.id !== oauth.userId) {
-          return redirectError('bind_session_mismatch')
-        }
+        if (!viewer || viewer.id !== oauth.userId) return redirectError('bind_session_mismatch')
       }
       const code = url.searchParams.get('code') || ''
-      if (!code) {
-        return redirectError('access_denied')
-      }
+      if (!code) return redirectError('access_denied')
       const identity = await wechat.exchangeCode({ channel: oauth.channel, code })
-      if (oauth.mode === 'bind') {
-        const { user: viewer } = await resolveRequestViewer(request)
-        if (!viewer || viewer.id !== oauth.userId) {
-          return redirectError('bind_session_mismatch')
-        }
-        await community.bindWechatIdentity({
-          userId: viewer.id,
-          channel: oauth.channel,
-          appId: identity.appId,
-          openid: identity.openid,
-          unionid: identity.unionid,
-          nickname: identity.nickname,
-          avatarUrl: identity.avatarUrl,
-        })
-        return redirectResponse('/workspace', { 'Set-Cookie': clearState })
-      }
-      const session = await community.loginWithWechat({
+      const identityPayload = {
         channel: oauth.channel,
         appId: identity.appId,
         openid: identity.openid,
         unionid: identity.unionid,
         nickname: identity.nickname,
         avatarUrl: identity.avatarUrl,
-        inviteId: oauth.inviteId,
-      })
+      }
+      if (oauth.mode === 'bind') {
+        const { user: viewer } = await resolveRequestViewer(request)
+        if (!viewer || viewer.id !== oauth.userId) return redirectError('bind_session_mismatch')
+        await community.bindWechatIdentity({ userId: viewer.id, ...identityPayload })
+        return redirectResponse('/workspace', { 'Set-Cookie': clearState })
+      }
+      const session = await community.loginWithWechat({ ...identityPayload, inviteId: oauth.inviteId })
       const sessionCookie = buildCookieHeader(SESSION_COOKIE, session.token, SESSION_MAX_AGE_SECONDS, secure)
       return redirectResponse('/workspace', { 'Set-Cookie': [clearState, sessionCookie] })
     } catch (error) {
@@ -668,35 +589,25 @@ export function createFetchHandler({
 
     if (pathname === '/api/health') {
       const ok = await repository.ping()
-      if (!ok) {
-        return jsonResponse(503, {
-          ok: false,
-          service: 'szms',
-          error: { code: 'db_unavailable', message: '数据库不可用' },
-        }, { headOnly })
-      }
-      return jsonResponse(200, { ok: true, service: 'szms', time: new Date().toISOString() }, { headOnly })
+      return ok
+        ? jsonResponse(200, { ok: true, service: 'szms', time: new Date().toISOString() }, { headOnly })
+        : jsonResponse(503, { ok: false, service: 'szms', error: { code: 'db_unavailable', message: '数据库不可用' } }, { headOnly })
     }
 
     if (pathname === '/api/auth/providers') {
-      return jsonResponse(200, {
-        wechat: wechat.channels(),
-        turnstileEnabled: Boolean(turnstileSecretKey),
-      }, { headOnly })
+      return jsonResponse(200, { wechat: wechat.channels(), turnstileEnabled: Boolean(turnstileSecretKey) }, { headOnly })
     }
 
     if (pathname === '/api/auth/wechat/callback') {
       if (headOnly) {
-        return jsonResponse(405, {
-          error: { code: 'method_not_allowed', message: '微信回调只支持 GET' },
-        }, { headOnly: true, headers: { Allow: 'GET' } })
+        return jsonResponse(405, { error: { code: 'method_not_allowed', message: '微信回调只支持 GET' } }, { headOnly: true, headers: { Allow: 'GET' } })
       }
       return handleWechatCallback(request, url)
     }
 
     if (pathname === '/api/auth/me') {
       const { user } = await resolveRequestViewer(request)
-      return jsonResponse(200, { user }, { headOnly, headers: { 'Cache-Control': 'private, no-store', Vary: 'Cookie' } })
+      return jsonResponse(200, { user }, { headOnly, headers: PRIVATE_NO_STORE_HEADERS })
     }
 
     if (pathname === '/api/admin/users') {
@@ -712,85 +623,47 @@ export function createFetchHandler({
     if (pathname === '/api/admin/sync') {
       await requireUser(request, ['admin'])
       const targetAdapter = syncAdapter ?? backupAdapter
-      if (!targetAdapter) {
-        throw apiError(503, 'sync_not_configured', '当前环境未配置自动同步适配器')
-      }
-      const status = await getSyncStatus(targetAdapter, {
+      if (!targetAdapter) throw apiError(503, 'sync_not_configured', '当前环境未配置自动同步适配器')
+      return jsonResponse(200, await getSyncStatus(targetAdapter, {
         r2,
         docId: syncConfig?.docId,
         autoSyncEnabled: Boolean(syncConfig?.autoSyncEnabled),
         intervalHours: syncConfig?.intervalHours ?? null,
         cookieConfigured: Boolean(syncConfig?.cookie),
         lockKey: syncConfig?.lockKey ?? 'default',
-      })
-      return jsonResponse(200, status, { headOnly })
+      }), { headOnly })
     }
 
     if (pathname === '/api/admin/backups') {
       await requireUser(request, ['admin'])
-      if (!r2) {
-        return jsonResponse(200, { configured: false, backups: [] }, { headOnly })
-      }
-      const backups = await listR2Backups(r2, { limit: query.limit })
-      return jsonResponse(200, { configured: true, backups }, { headOnly })
+      return r2
+        ? jsonResponse(200, { configured: true, backups: await listR2Backups(r2, { limit: query.limit }) }, { headOnly })
+        : jsonResponse(200, { configured: false, backups: [] }, { headOnly })
     }
 
     const backupMatch = pathname.match(/^\/api\/admin\/backups\/([^/]+)$/)
     if (backupMatch) {
       await requireUser(request, ['admin'])
-      const name = decodePath(backupMatch[1])
-      if (name === null) {
-        return jsonResponse(400, { error: { code: 'bad_request', message: '无效的备份文件名' } }, { headOnly })
-      }
-      if (!r2) {
-        return jsonResponse(503, { error: { code: 'r2_not_configured', message: '当前环境未配置 R2 备份存储' } }, { headOnly })
-      }
+      const name = requireDecodedParam(backupMatch, '无效的备份文件名')
+      if (!r2) return jsonResponse(503, { error: { code: 'r2_not_configured', message: '当前环境未配置 R2 备份存储' } }, { headOnly })
       const { invalid, backup } = await getR2Backup(r2, name)
-      if (invalid) {
-        return jsonResponse(400, { error: { code: 'bad_request', message: '无效的备份文件名' } }, { headOnly })
-      }
-      if (!backup) {
-        return jsonResponse(404, { error: { code: 'not_found', message: '找不到这个备份文件' } }, { headOnly })
-      }
-      const headers = new Headers({
-        ...SECURITY_HEADERS,
-        'Content-Type': 'application/json; charset=utf-8',
-        'Content-Disposition': `attachment; filename="${backup.name}"`,
-        'Cache-Control': 'no-store',
+      if (invalid) return jsonResponse(400, { error: { code: 'bad_request', message: '无效的备份文件名' } }, { headOnly })
+      if (!backup) return jsonResponse(404, { error: { code: 'not_found', message: '找不到这个备份文件' } }, { headOnly })
+      return new Response(headOnly ? null : backup.body, {
+        status: 200,
+        headers: new Headers({
+          ...SECURITY_HEADERS,
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Disposition': `attachment; filename="${backup.name}"`,
+          'Cache-Control': 'no-store',
+        }),
       })
-      return new Response(headOnly ? null : backup.body, { status: 200, headers })
-    }
-
-    if (pathname === '/api/bootstrap') {
-      return servePublicCatalog(request, url, ctx, headOnly, 'bootstrap')
-    }
-
-    if (pathname === '/api/shop-options') {
-      return servePublicCatalog(request, url, ctx, headOnly, 'shopOptions')
     }
 
     if (pathname === '/api/submissions') {
       const user = await requireUser(request)
-      const submissions = await community.listSubmissions({
-        viewerId: user.id,
-        status: query.status ?? '',
-      })
+      const submissions = await community.listSubmissions({ viewerId: user.id, status: query.status ?? '' })
       return jsonResponse(200, { submissions, total: submissions.length }, { headOnly })
-    }
-
-    if (pathname === '/api/meta') {
-      return servePublicCatalog(request, url, ctx, headOnly, 'meta')
-    }
-
-    if (pathname === '/api/items') {
-      if (!hasViewerCookieHeader(request.headers.get('cookie'))) {
-        return servePublicCatalog(request, url, ctx, headOnly, 'items', query)
-      }
-      const { viewer } = await resolveRequestViewer(request)
-      return jsonResponse(200, await repository.listItems(query, viewer), {
-        headOnly,
-        headers: { 'Cache-Control': 'private, no-store', Vary: 'Cookie' },
-      })
     }
 
     if (pathname === '/api/random') {
@@ -803,41 +676,24 @@ export function createFetchHandler({
 
     const itemMatch = pathname.match(/^\/api\/items\/([^/]+)$/)
     if (itemMatch) {
-      const id = decodePath(itemMatch[1])
-      if (id === null) {
-        return jsonResponse(400, { error: { code: 'bad_request', message: '无效的记录编号' } }, { headOnly })
-      }
+      const id = requireDecodedParam(itemMatch, '无效的记录编号')
       if (!hasViewerCookieHeader(request.headers.get('cookie'))) {
         return servePublicCatalog(request, url, ctx, headOnly, 'item', id)
       }
       const { viewer } = await resolveRequestViewer(request)
       const found = await repository.getItem(id, viewer)
-      if (!found) {
-        return jsonResponse(404, { error: { code: 'not_found', message: '找不到这条记录' } }, { headOnly })
-      }
-      return jsonResponse(200, found, {
-        headOnly,
-        headers: { 'Cache-Control': 'private, no-store', Vary: 'Cookie' },
-      })
+      if (!found) return jsonResponse(404, { error: { code: 'not_found', message: '找不到这条记录' } }, { headOnly })
+      return jsonResponse(200, found, { headOnly, headers: PRIVATE_NO_STORE_HEADERS })
     }
 
-    if (pathname === '/api/suggest') {
-      return servePublicCatalog(request, url, ctx, headOnly, 'suggest', {
-        q: query.q ?? '',
-        limit: query.limit ?? 6,
-      })
+    if (pathname === '/api/items' && hasViewerCookieHeader(request.headers.get('cookie'))) {
+      const { viewer } = await resolveRequestViewer(request)
+      return jsonResponse(200, await repository.listItems(query, viewer), { headOnly, headers: PRIVATE_NO_STORE_HEADERS })
     }
 
-    if (pathname === '/api/warnings') {
-      return servePublicCatalog(request, url, ctx, headOnly, 'warnings', query.q ?? '')
-    }
-
-    if (pathname === '/api/tips') {
-      return servePublicCatalog(request, url, ctx, headOnly, 'tips')
-    }
-
-    if (pathname === '/api/stats') {
-      return servePublicCatalog(request, url, ctx, headOnly, 'stats')
+    const publicCatalog = matchPublicCatalogRoute(url)
+    if (publicCatalog) {
+      return servePublicCatalog(request, url, ctx, headOnly, publicCatalog.kind, publicCatalog.param)
     }
 
     return jsonResponse(404, { error: { code: 'not_found', message: '接口不存在' } }, { headOnly })
@@ -848,59 +704,40 @@ export function createFetchHandler({
     const secure = requestIsSecure(request, url)
 
     if (pathname === '/api/auth/logout') {
-      const cookies = parseCookies(request)
-      const token = cookies[SESSION_COOKIE] || ''
+      const token = parseCookies(request)[SESSION_COOKIE] || ''
       if (token) await community.revokeSession(token)
-      return jsonResponse(200, { ok: true }, {
-        headers: { 'Set-Cookie': buildCookieHeader(SESSION_COOKIE, '', 0, secure) },
-      })
+      return jsonResponse(200, { ok: true }, { headers: { 'Set-Cookie': buildCookieHeader(SESSION_COOKIE, '', 0, secure) } })
     }
 
     const checkinMatch = pathname.match(/^\/api\/shops\/([^/]+)\/checkin$/)
     if (checkinMatch) {
-      const id = decodePath(checkinMatch[1])
-      if (id === null) throw apiError(400, 'bad_request', '无效的店铺编号')
+      const id = requireDecodedParam(checkinMatch, '无效的店铺编号')
       const body = await readJsonBody(request, { optional: true })
       const actor = await resolveFeedbackActor(request, body)
-      const result = await community.toggleShopCheckin({
-        userId: actor.userId,
-        guestHash: actor.guestHash,
-        shopId: id,
-      })
+      const result = await community.toggleShopCheckin({ userId: actor.userId, guestHash: actor.guestHash, shopId: id })
       await notifyCatalogMutated(url.origin, ctx, [`/api/items/${encodeURIComponent(result.shopId || id)}`])
-      const extraHeaders = actor.issuedGuestCookie
-        ? { 'Set-Cookie': buildCookieHeader(GUEST_COOKIE, actor.issuedGuestCookie, GUEST_MAX_AGE_SECONDS, secure) }
-        : null
-      return jsonResponse(200, result, { headers: extraHeaders })
+      return jsonResponse(200, result, { headers: guestCookieHeaders(actor, secure) })
     }
 
     const recVoteMatch = pathname.match(/^\/api\/recommendations\/([^/]+)\/vote$/)
     if (recVoteMatch) {
-      const id = decodePath(recVoteMatch[1])
-      if (id === null) throw apiError(400, 'bad_request', '无效的推荐编号')
+      const id = requireDecodedParam(recVoteMatch, '无效的推荐编号')
       const body = await readJsonBody(request)
       const actor = await resolveFeedbackActor(request, body)
       const result = await community.toggleRecommendationVote({
-        userId: actor.userId,
-        guestHash: actor.guestHash,
-        recommendationId: id,
-        value: body.value,
+        userId: actor.userId, guestHash: actor.guestHash, recommendationId: id, value: body.value,
       })
       await notifyCatalogMutated(url.origin, ctx, [
         result.shopId ? `/api/items/${encodeURIComponent(result.shopId)}` : null,
         `/api/items/${encodeURIComponent(id)}`,
       ])
-      const extraHeaders = actor.issuedGuestCookie
-        ? { 'Set-Cookie': buildCookieHeader(GUEST_COOKIE, actor.issuedGuestCookie, GUEST_MAX_AGE_SECONDS, secure) }
-        : null
-      return jsonResponse(200, result, { headers: extraHeaders })
+      return jsonResponse(200, result, { headers: guestCookieHeaders(actor, secure) })
     }
 
     const reviewWithdrawMatch = pathname.match(/^\/api\/shops\/([^/]+)\/review\/withdraw$/)
     if (reviewWithdrawMatch) {
       const user = await requireUser(request)
-      const id = decodePath(reviewWithdrawMatch[1])
-      if (id === null) throw apiError(400, 'bad_request', '无效的店铺编号')
+      const id = requireDecodedParam(reviewWithdrawMatch, '无效的店铺编号')
       const result = await community.withdrawShopReview({ userId: user.id, shopId: id })
       await notifyCatalogMutated(url.origin, ctx, [`/api/items/${encodeURIComponent(id)}`])
       return jsonResponse(200, result)
@@ -909,14 +746,9 @@ export function createFetchHandler({
     const shopReviewMatch = pathname.match(/^\/api\/shops\/([^/]+)\/review$/)
     if (shopReviewMatch) {
       const user = await requireUser(request)
-      const id = decodePath(shopReviewMatch[1])
-      if (id === null) throw apiError(400, 'bad_request', '无效的店铺编号')
+      const id = requireDecodedParam(shopReviewMatch, '无效的店铺编号')
       const body = await readJsonBody(request)
-      const review = await community.saveShopReview({
-        userId: user.id,
-        shopId: id,
-        content: body.content,
-      })
+      const review = await community.saveShopReview({ userId: user.id, shopId: id, content: body.content })
       await notifyCatalogMutated(url.origin, ctx, [`/api/items/${encodeURIComponent(id)}`])
       return jsonResponse(200, { review })
     }
@@ -924,17 +756,10 @@ export function createFetchHandler({
     const reviewVisibilityMatch = pathname.match(/^\/api\/admin\/reviews\/([^/]+)\/visibility$/)
     if (reviewVisibilityMatch) {
       const admin = await requireUser(request, ['admin'])
-      const id = decodePath(reviewVisibilityMatch[1])
-      if (id === null) throw apiError(400, 'bad_request', '无效的评价编号')
+      const id = requireDecodedParam(reviewVisibilityMatch, '无效的评价编号')
       const body = await readJsonBody(request)
-      const review = await community.setReviewVisibility({
-        actorUserId: admin.id,
-        reviewId: id,
-        hidden: body.hidden,
-      })
-      await notifyCatalogMutated(url.origin, ctx, [
-        review?.shopId ? `/api/items/${encodeURIComponent(review.shopId)}` : null,
-      ])
+      const review = await community.setReviewVisibility({ actorUserId: admin.id, reviewId: id, hidden: body.hidden })
+      await notifyCatalogMutated(url.origin, ctx, [review?.shopId ? `/api/items/${encodeURIComponent(review.shopId)}` : null])
       return jsonResponse(200, { review })
     }
 
@@ -942,12 +767,8 @@ export function createFetchHandler({
       const body = await readJsonBody(request)
       const channel = String(body.channel ?? '')
       const mode = body.mode === 'bind' ? 'bind' : 'login'
-      if (body.mode !== undefined && mode !== body.mode) {
-        throw apiError(400, 'invalid_mode', '不支持的登录模式')
-      }
-      if (!wechat.channels()[channel]) {
-        throw apiError(503, 'wechat_not_configured', '这个微信登录通道尚未配置')
-      }
+      if (body.mode !== undefined && mode !== body.mode) throw apiError(400, 'invalid_mode', '不支持的登录模式')
+      if (!wechat.channels()[channel]) throw apiError(503, 'wechat_not_configured', '这个微信登录通道尚未配置')
       let viewer = null
       let invite = null
       if (mode === 'bind') {
@@ -958,72 +779,50 @@ export function createFetchHandler({
         if (!invite) throw apiError(400, 'invalid_invite', '邀请码无效或已失效')
       }
       const state = await community.createOAuthState({
-        channel,
-        mode,
-        userId: viewer?.id ?? null,
-        inviteId: invite?.inviteId ?? null,
-        ttlSeconds: OAUTH_STATE_SECONDS,
+        channel, mode, userId: viewer?.id ?? null, inviteId: invite?.inviteId ?? null, ttlSeconds: OAUTH_STATE_SECONDS,
       })
       const redirectUri = `${resolvePublicOrigin(request, url)}/api/auth/wechat/callback`
       const authUrl = wechat.authorizationUrl({ channel, state: state.state, redirectUri })
       return jsonResponse(200, { url: authUrl }, {
-        headers: {
-          'Set-Cookie': buildCookieHeader(OAUTH_STATE_COOKIE, state.state, OAUTH_STATE_SECONDS, secure, '/api/auth/wechat'),
-        },
+        headers: { 'Set-Cookie': buildCookieHeader(OAUTH_STATE_COOKIE, state.state, OAUTH_STATE_SECONDS, secure, '/api/auth/wechat') },
       })
     }
 
     if (pathname === '/api/auth/login-code') {
       const user = await requireUser(request)
-      const result = await community.rotateLoginCodeForUser({
-        userId: user.id,
-        generatedByUserId: user.id,
-        label: '备用登录码',
-      })
-      return jsonResponse(200, result)
+      return jsonResponse(200, await community.rotateLoginCodeForUser({
+        userId: user.id, generatedByUserId: user.id, label: '备用登录码',
+      }))
     }
 
     const adminLoginCodeMatch = pathname.match(/^\/api\/admin\/users\/([^/]+)\/login-code$/)
     if (adminLoginCodeMatch) {
       const admin = await requireUser(request, ['admin'])
-      const id = decodePath(adminLoginCodeMatch[1])
-      if (id === null) throw apiError(400, 'bad_request', '无效的用户编号')
-      const result = await community.rotateLoginCodeForUser({
-        userId: id,
-        generatedByUserId: admin.id,
-        label: '管理员重置登录码',
-      })
-      return jsonResponse(200, result)
+      const id = requireDecodedParam(adminLoginCodeMatch, '无效的用户编号')
+      return jsonResponse(200, await community.rotateLoginCodeForUser({
+        userId: id, generatedByUserId: admin.id, label: '管理员重置登录码',
+      }))
     }
 
     const userRoleMatch = pathname.match(/^\/api\/admin\/users\/([^/]+)\/role$/)
     if (userRoleMatch) {
       const admin = await requireUser(request, ['admin'])
-      const id = decodePath(userRoleMatch[1])
-      if (id === null) throw apiError(400, 'bad_request', '无效的用户编号')
+      const id = requireDecodedParam(userRoleMatch, '无效的用户编号')
       const body = await readJsonBody(request)
-      const user = await community.updateUserRole({ actorUserId: admin.id, userId: id, role: body.role })
-      return jsonResponse(200, { user })
+      return jsonResponse(200, { user: await community.updateUserRole({ actorUserId: admin.id, userId: id, role: body.role }) })
     }
 
     if (pathname === '/api/admin/backups') {
       await requireUser(request, ['admin'])
-      if (!r2 || !backupAdapter) {
-        throw apiError(503, 'r2_not_configured', '当前环境未配置 R2 备份存储')
-      }
-      const backup = await createR2Backup(backupAdapter, r2, { keepDays: backupKeepDays })
-      return jsonResponse(201, { backup })
+      if (!r2 || !backupAdapter) throw apiError(503, 'r2_not_configured', '当前环境未配置 R2 备份存储')
+      return jsonResponse(201, { backup: await createR2Backup(backupAdapter, r2, { keepDays: backupKeepDays }) })
     }
 
     if (pathname === '/api/admin/sync') {
       await requireUser(request, ['admin'])
-      if (!syncAdapter) {
-        throw apiError(503, 'sync_not_configured', '当前环境未配置可写同步数据库')
-      }
+      if (!syncAdapter) throw apiError(503, 'sync_not_configured', '当前环境未配置可写同步数据库')
       const body = await readJsonBody(request, { maxBytes: MAX_ADMIN_SYNC_JSON_BYTES, optional: true })
-      const snapshot = body.snapshot && typeof body.snapshot === 'object' && !Array.isArray(body.snapshot)
-        ? body.snapshot
-        : null
+      const snapshot = body.snapshot && typeof body.snapshot === 'object' && !Array.isArray(body.snapshot) ? body.snapshot : null
       if (body.snapshot !== undefined && body.snapshot !== null && !snapshot) {
         throw apiError(400, 'invalid_payload', 'snapshot 必须是 JSON 对象')
       }
@@ -1038,9 +837,7 @@ export function createFetchHandler({
         ...(syncConfig?.maxStatements !== undefined ? { maxStatements: syncConfig.maxStatements } : {}),
         beforeWrite: syncConfig?.beforeWrite ?? null,
       })
-      if (result?.changed) {
-        await notifyCatalogMutated(url.origin, ctx)
-      }
+      if (result?.changed) await notifyCatalogMutated(url.origin, ctx)
       return jsonResponse(200, result)
     }
 
@@ -1056,38 +853,30 @@ export function createFetchHandler({
     if (pathname === '/api/admin/users') {
       const admin = await requireUser(request, ['admin'])
       const body = await readJsonBody(request)
-      const created = await community.createUserWithCode({
+      return jsonResponse(201, await community.createUserWithCode({
         displayName: body.displayName,
         role: body.role || 'member',
         label: body.label ?? '',
         expiresAt: body.expiresAt || null,
         createdByUserId: admin.id,
-      })
-      return jsonResponse(201, created)
+      }))
     }
 
     if (pathname === '/api/submissions') {
       const user = await requireUser(request)
       const body = await readJsonBody(request)
-      const submission = await community.createSubmission({
-        submitterUserId: user.id,
-        kind: body.kind,
-        payload: body.payload,
+      return jsonResponse(201, {
+        submission: await community.createSubmission({ submitterUserId: user.id, kind: body.kind, payload: body.payload }),
       })
-      return jsonResponse(201, { submission })
     }
 
     const reviewMatch = pathname.match(/^\/api\/submissions\/([^/]+)\/review$/)
     if (reviewMatch) {
       const reviewer = await requireUser(request, ['reviewer', 'admin'])
-      const id = decodePath(reviewMatch[1])
-      if (id === null) throw apiError(400, 'bad_request', '无效的投稿编号')
+      const id = requireDecodedParam(reviewMatch, '无效的投稿编号')
       const body = await readJsonBody(request)
       const result = await community.reviewSubmission({
-        submissionId: id,
-        reviewerUserId: reviewer.id,
-        decision: body.decision,
-        note: body.note ?? '',
+        submissionId: id, reviewerUserId: reviewer.id, decision: body.decision, note: body.note ?? '',
       })
       if (body.decision === 'approve') {
         const extra = []
@@ -1139,15 +928,12 @@ export function createFetchHandler({
 
     if (!isApi && !isMap) {
       if (method !== 'GET' && method !== 'HEAD') {
-        return jsonResponse(405, {
-          error: { code: 'method_not_allowed', message: '只支持 GET / HEAD' },
-        }, { headers: { Allow: 'GET, HEAD' } })
+        return jsonResponse(405, { error: { code: 'method_not_allowed', message: '只支持 GET / HEAD' } }, { headers: { Allow: 'GET, HEAD' } })
       }
       return null
     }
 
-    const allowed = method === 'GET' || method === 'HEAD' || (isApi && method === 'POST')
-    if (!allowed) {
+    if (!(method === 'GET' || method === 'HEAD' || (isApi && method === 'POST'))) {
       const allow = isApi ? 'GET, HEAD, POST' : 'GET, HEAD'
       return jsonResponse(405, {
         error: { code: 'method_not_allowed', message: isApi ? '只支持 GET / HEAD / POST' : '只支持 GET / HEAD' },
@@ -1156,37 +942,25 @@ export function createFetchHandler({
 
     try {
       if (isApi) {
-        if (method === 'POST') {
-          return await handleApiPost(request, url, pathname, ctx)
-        }
-        return await handleApiGetOrHead(request, url, pathname, headOnly, ctx)
+        return method === 'POST'
+          ? await handleApiPost(request, url, pathname, ctx)
+          : await handleApiGetOrHead(request, url, pathname, headOnly, ctx)
       }
       return await handleMapRedirect(url, pathname, headOnly, ctx)
     } catch (error) {
       const known = Number.isInteger(error?.status)
         && ((error.status >= 400 && error.status < 500) || (error.expose === true && error.status >= 500 && error.status < 600))
       if (known) {
-        const errorBody = {
-          code: error.code || 'request_error',
-          message: error.message || '请求失败',
-        }
+        const errorBody = { code: error.code || 'request_error', message: error.message || '请求失败' }
         if (error.details) errorBody.details = error.details
-        return jsonResponse(error.status, { error: errorBody }, {
-          headOnly,
-          headers: error.headers ?? null,
-        })
+        return jsonResponse(error.status, { error: errorBody }, { headOnly, headers: error.headers ?? null })
       }
       console.error('[szms] request failed:', error)
-      if (isApi) {
-        return jsonResponse(500, {
-          error: { code: 'internal_error', message: '服务器内部错误' },
-        }, { headOnly })
-      }
-      return textResponse(500, 'Internal server error', { headOnly })
+      return isApi
+        ? jsonResponse(500, { error: { code: 'internal_error', message: '服务器内部错误' } }, { headOnly })
+        : textResponse(500, 'Internal server error', { headOnly })
     }
   }
 
-  return {
-    fetch: handleRequest,
-  }
+  return { fetch: handleRequest }
 }
