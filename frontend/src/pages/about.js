@@ -2,6 +2,7 @@ import { api } from '../api.js'
 import { h, isAbortError, setChildren } from '../lib/dom.js'
 import { icon } from '../lib/icons.js'
 import { formatDate, formatDateTime, formatNumber } from '../lib/format.js'
+import { SOURCE_URL } from '../config.js'
 import { errorState, skeletonBlock } from '../components/states.js'
 
 const TAB_KIND_LABELS = {
@@ -18,12 +19,14 @@ const TAB_KIND_LABELS = {
   'places-empty': '空表',
 }
 
-function sourceCard(meta) {
+function sourceCard(meta, stats) {
+  const summaryNote = meta.summaryNote || stats.about?.summaryNote || ''
+  const sourceUrl = meta.source?.url || SOURCE_URL
   return h('section', { class: 'about-card about-card--source' },
     h('div', { class: 'about-card-head' },
       h('div', {},
         h('p', { class: 'eyebrow' }, '数据来源'),
-        h('h2', { class: 'about-card-title' }, meta.source.title || meta.site.title),
+        h('h2', { class: 'about-card-title' }, meta.source?.title || meta.site?.title || '深圳焚诀'),
         h('p', { class: 'about-card-text' }, '一张由群友共同维护的深圳本地美食腾讯文档，网页是它的检索视图。'),
       ),
       h('span', { class: 'about-seal' }, '群友共创'),
@@ -32,34 +35,34 @@ function sourceCard(meta) {
       h('div', { class: 'source-row' },
         icon('clock', 16),
         h('span', {}, '快照导出'),
-        h('strong', {}, formatDate(meta.source.exportedAt)),
+        h('strong', {}, formatDate(meta.source?.exportedAt)),
       ),
       h('div', { class: 'source-row' },
         icon('sparkle', 16),
         h('span', {}, '本次入库'),
-        h('strong', {}, formatDateTime(meta.source.importedAt)),
+        h('strong', {}, formatDateTime(meta.source?.importedAt)),
       ),
       h('div', { class: 'source-row' },
         icon('store', 16),
         h('span', {}, '页面收录'),
-        h('strong', {}, `${formatNumber(meta.totals.items)} 家店铺`),
+        h('strong', {}, `${formatNumber(meta.totals?.items)} 家店铺`),
       ),
       h('div', { class: 'source-row' },
         icon('alert', 16),
         h('span', {}, '避雷快照'),
-        h('strong', {}, `${formatNumber(meta.totals.warnings)} 条`) 
-        ),
+        h('strong', {}, `${formatNumber(meta.totals?.warnings)} 条`),
+      ),
       h('div', { class: 'source-row' },
         icon('store', 16),
         h('span', {}, '推荐记录'),
-        h('strong', {}, `${formatNumber(meta.totals.recommendations)} 条`),
+        h('strong', {}, `${formatNumber(meta.totals?.recommendations)} 条`),
       ),
     ),
-    meta.summaryNote
-      ? h('p', { class: 'source-quote' }, icon('quote', 16), meta.summaryNote)
+    summaryNote
+      ? h('p', { class: 'source-quote' }, icon('quote', 16), summaryNote)
       : null,
     h('div', { class: 'about-card-actions' },
-      h('a', { class: 'btn btn-primary', href: meta.source.url, target: '_blank', rel: 'noopener noreferrer' },
+      h('a', { class: 'btn btn-primary', href: sourceUrl, target: '_blank', rel: 'noopener noreferrer' },
         '打开腾讯文档原表', icon('external', 15)),
       h('a', { class: 'btn btn-soft', href: '/explore' }, '回到美食检索'),
     ),
@@ -94,6 +97,7 @@ function pipelineCard() {
 
 function qualityCard(stats) {
   const quality = stats.quality ?? {}
+  const qualityIssues = stats.about?.qualityIssues ?? []
   const metrics = [
     { label: '缺地址', value: quality.missingAddress },
     { label: '缺推荐菜 / 品名', value: quality.missingDishOrItem },
@@ -114,16 +118,18 @@ function qualityCard(stats) {
         h('span', {}, metric.label),
       )),
     ),
-    h('div', { class: 'about-notes' },
-      h('h3', {}, '原表维护者记录的问题'),
-      h('ul', { class: 'note-list' },
-        ...(stats.about.qualityIssues ?? []).map((issue) => h('li', {},
-          h('strong', {}, issue.issue),
-          issue.scope ? h('span', {}, issue.scope) : null,
-          issue.suggestion ? h('em', {}, `建议：${issue.suggestion}`) : null,
-        )),
-      ),
-    ),
+    qualityIssues.length > 0
+      ? h('div', { class: 'about-notes' },
+        h('h3', {}, '原表维护者记录的问题'),
+        h('ul', { class: 'note-list' },
+          ...qualityIssues.map((issue) => h('li', {},
+            h('strong', {}, issue.issue),
+            issue.scope ? h('span', {}, issue.scope) : null,
+            issue.suggestion ? h('em', {}, `建议：${issue.suggestion}`) : null,
+          )),
+        ),
+      )
+      : null,
   )
 }
 
@@ -136,7 +142,7 @@ function profileCard(stats) {
       ),
     ),
     h('div', { class: 'profile-list' },
-      ...(stats.about.contentProfile ?? []).map((profile) => h('div', { class: 'profile-row' },
+      ...(stats.about?.contentProfile ?? []).map((profile) => h('div', { class: 'profile-row' },
         h('strong', {}, profile.category),
         h('span', {}, profile.examples),
       )),
@@ -145,7 +151,7 @@ function profileCard(stats) {
 }
 
 function nextStepsCard(stats) {
-  const steps = stats.about.nextSteps ?? []
+  const steps = stats.about?.nextSteps ?? []
   return h('section', { class: 'about-card' },
     h('div', { class: 'about-card-head' },
       h('div', {},
@@ -157,15 +163,15 @@ function nextStepsCard(stats) {
       ...steps.map((step) => h('li', {}, step.text)),
     ),
     h('div', { class: 'refresh-box' },
-      h('p', {}, '更新数据的命令（在项目根目录运行）：'),
-      h('pre', {}, h('code', {}, 'node database/scripts/fetch-sheet.mjs\nnode database/scripts/build-v2.mjs')),
-      h('p', { class: 'refresh-note' }, '抓取脚本只读取公开可访问的快照；遇到需要登录或权限的情况，请由维护者先导出表格再替换 database/source/sheet-data.json。'),
+      h('p', {}, '更新数据的命令（在项目根目录运行，增量同步会自动先备份并保留社区数据）：'),
+      h('pre', {}, h('code', {}, 'pnpm fetch:sheet\npnpm sync:db')),
+      h('p', { class: 'refresh-note' }, '仅全新空库时使用 pnpm build:db。抓取脚本只读取公开可访问的快照；遇到需要登录或权限的情况，请由维护者先导出表格再替换 database/source/sheet-data.json。'),
     ),
   )
 }
 
 function tabsCard(meta) {
-  const tabs = meta.source.tabs ?? []
+  const tabs = meta.source?.tabs ?? []
   return h('section', { class: 'about-card about-card--tabs' },
     h('div', { class: 'about-card-head' },
       h('div', {},
@@ -207,7 +213,7 @@ export function render(container, ctx) {
       if (ctx.signal.aborted) return
       setChildren(content,
         h('div', { class: 'about-grid' },
-          sourceCard(meta),
+          sourceCard(meta, stats),
           pipelineCard(),
           qualityCard(stats),
           profileCard(stats),

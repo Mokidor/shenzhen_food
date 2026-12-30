@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 
 import { backupDatabase } from './backup-db.mjs'
+import { hasFlag, parseFlag } from '../lib/cli-args.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const DEFAULT_DB = resolve(HERE, '../data/szms.sqlite')
@@ -42,9 +43,9 @@ CREATE TABLE IF NOT EXISTS legacy_shop_votes (
 CREATE INDEX IF NOT EXISTS idx_legacy_shop_votes_shop ON legacy_shop_votes(shop_id);
 `
 
-function viewDefinition() {
-  const schema = readFileSync(SCHEMA_PATH, 'utf8')
-  const match = schema.match(/CREATE VIEW shop_stats[\s\S]*?;\n/)
+export function extractShopStatsViewDefinition(schemaPath = SCHEMA_PATH) {
+  const schema = readFileSync(schemaPath, 'utf8')
+  const match = schema.match(/CREATE VIEW(?:\s+IF\s+NOT\s+EXISTS)?\s+shop_stats[\s\S]*?;(?:\r?\n|$)/)
   if (!match) throw new Error('找不到 shop_stats 视图定义')
   return match[0].trimEnd().replace(/;$/, '')
 }
@@ -53,17 +54,33 @@ function tableExists(db, name) {
   return Boolean(db.prepare("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?").get(name))
 }
 
-export function migrateVotes({ dbPath = DEFAULT_DB, backup = true, backupDir } = {}) {
+export function migrateVotes({ dbPath = process.env.SZMS_DB_PATH ?? DEFAULT_DB, backup = true, backupDir } = {}) {
   const resolved = resolve(dbPath)
   if (!existsSync(resolved)) throw new Error(`数据库不存在：${resolved}`)
 
   let db = new DatabaseSync(resolved)
   let hasOldVotes = false
   let hasNewTables = false
+  let needsRecIdxUpdate = false
+  let needsReportIdxUpdate = false
   let viewUpToDate = false
   try {
+    db.exec('PRAGMA busy_timeout = 10000')
+    if (!tableExists(db, 'shops') || !tableExists(db, 'recommendations')) {
+      throw new Error(`目标数据库缺少 shops/recommendations 表，不是有效的 v2 运行库：${resolved}`)
+    }
     hasOldVotes = tableExists(db, 'votes')
     hasNewTables = tableExists(db, 'recommendation_votes') && tableExists(db, 'legacy_shop_votes')
+
+    const indexes = new Map(
+      db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'index'").all()
+        .map((row) => [row.name, row.sql ?? '']),
+    )
+    const recIdxSql = indexes.get('ux_recommendations_sheet_row') ?? ''
+    needsRecIdxUpdate = Boolean(recIdxSql) && !recIdxSql.includes("status = 'published'")
+    const reportIdxSql = indexes.get('ux_reports_sheet_row') ?? ''
+    needsReportIdxUpdate = Boolean(reportIdxSql) && !reportIdxSql.includes("status = 'published'")
+
     const view = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'shop_stats'").get()
     viewUpToDate = Boolean(view?.sql?.includes('recommendation_votes')
       && view.sql.includes('legacy_shop_votes')
@@ -72,12 +89,19 @@ export function migrateVotes({ dbPath = DEFAULT_DB, backup = true, backupDir } =
     db.close()
   }
 
-  if (!hasOldVotes && hasNewTables && viewUpToDate) return { changed: false, backup: null }
+  if (!hasOldVotes && hasNewTables && !needsRecIdxUpdate && !needsReportIdxUpdate && viewUpToDate) {
+    return { changed: false, backup: null }
+  }
 
   const backupPath = backup ? backupDatabase({ dbPath: resolved, backupDir }).path : null
   db = new DatabaseSync(resolved)
+  let inTransaction = false
   try {
+    db.exec('PRAGMA busy_timeout = 10000')
+    db.exec('PRAGMA foreign_keys = ON')
     db.exec('BEGIN IMMEDIATE')
+    inTransaction = true
+
     db.exec(DDL)
     db.exec('DROP VIEW IF EXISTS shop_stats')
 
@@ -131,12 +155,30 @@ export function migrateVotes({ dbPath = DEFAULT_DB, backup = true, backupDir } =
       db.exec('DROP TABLE votes')
     }
 
-    db.exec(viewDefinition())
+    if (needsRecIdxUpdate) {
+      db.exec('DROP INDEX IF EXISTS ux_recommendations_sheet_row')
+      db.exec(`
+        CREATE UNIQUE INDEX ux_recommendations_sheet_row
+          ON recommendations(source_tab, source_row) WHERE origin = 'sheet' AND status = 'published'
+      `)
+    }
+    if (needsReportIdxUpdate) {
+      db.exec('DROP INDEX IF EXISTS ux_reports_sheet_row')
+      db.exec(`
+        CREATE UNIQUE INDEX ux_reports_sheet_row
+          ON reports(source_tab, source_row) WHERE origin = 'sheet' AND status = 'published'
+      `)
+    }
+
+    db.exec(extractShopStatsViewDefinition())
     db.exec('COMMIT')
+    inTransaction = false
     const integrity = db.prepare('PRAGMA integrity_check').get()?.integrity_check
     if (integrity !== 'ok') throw new Error(`迁移后完整性检查失败：${integrity}`)
   } catch (error) {
-    try { db.exec('ROLLBACK') } catch { /* no active transaction */ }
+    if (inTransaction) {
+      try { db.exec('ROLLBACK') } catch { /* no active transaction */ }
+    }
     throw error
   } finally {
     db.close()
@@ -147,8 +189,12 @@ export function migrateVotes({ dbPath = DEFAULT_DB, backup = true, backupDir } =
 const invokedDirectly = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 if (invokedDirectly) {
   try {
-    const result = migrateVotes({ dbPath: process.argv[2] })
-    console.log(result.changed ? `推荐级投票迁移完成；备份：${result.backup}` : '投票已是推荐级结构，无需迁移')
+    const argv = process.argv.slice(2)
+    const flagDb = parseFlag(argv, '--db', undefined)
+    const positionalDb = argv.find((token) => !token.startsWith('--'))
+    const dbPath = flagDb ?? positionalDb ?? process.env.SZMS_DB_PATH ?? DEFAULT_DB
+    const result = migrateVotes({ dbPath, backup: !hasFlag(argv, '--no-backup') })
+    console.log(result.changed ? `推荐级投票迁移完成；备份：${result.backup ?? '已跳过'}` : '投票已是推荐级结构，无需迁移')
   } catch (error) {
     console.error(error?.message ?? error)
     process.exitCode = 1

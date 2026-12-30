@@ -152,6 +152,13 @@ export function createChrome() {
       if (active) link.setAttribute('aria-current', 'page')
       else link.removeAttribute('aria-current')
     }
+    const accountLink = header.querySelector('.account-link')
+    if (accountLink) {
+      const accountActive = routeName === 'workspace'
+      accountLink.classList.toggle('is-active', accountActive)
+      if (accountActive) accountLink.setAttribute('aria-current', 'page')
+      else accountLink.removeAttribute('aria-current')
+    }
     for (const link of bottomNav.querySelectorAll('.bottom-nav-link')) {
       const active = link.dataset.route === activeRoute
       link.classList.toggle('is-active', active)

@@ -21,6 +21,6 @@
     "approve:commenters": "node database/scripts/approve-source-commenters.mjs"
   },
   "engines": {
-    "node": ">=24"
+    "node": ">=22.13"
   }
 }

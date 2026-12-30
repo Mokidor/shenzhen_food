@@ -7,6 +7,7 @@ import { existsSync } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
 import { dirname, extname, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { DatabaseSync } from 'node:sqlite'
 
 import { createRepository } from './repository.mjs'
 import { createCommunityStore } from './community.mjs'
@@ -24,6 +25,39 @@ const OAUTH_STATE_COOKIE = 'szms_oauth_state'
 const OAUTH_STATE_SECONDS = 10 * 60
 const SESSION_MAX_AGE_SECONDS = 30 * 24 * 60 * 60
 const MAX_JSON_BYTES = 64 * 1024
+
+const REQUIRED_TABLES = [
+  'app_meta',
+  'categories',
+  'districts',
+  'source_tabs',
+  'users',
+  'invite_codes',
+  'auth_identities',
+  'oauth_states',
+  'sessions',
+  'submissions',
+  'shops',
+  'recommendations',
+  'reports',
+  'recommendation_votes',
+  'legacy_shop_votes',
+  'shop_reviews',
+  'source_commenter_accounts',
+  'source_reviews',
+  'moderation_log',
+  'tips',
+  'actions',
+  'likes_entries',
+  'about_notes',
+]
+
+const REQUIRED_SHOP_STATS_COLUMNS = [
+  'site_like_count',
+  'site_dislike_count',
+  'legacy_like_count',
+  'legacy_dislike_count',
+]
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -76,15 +110,104 @@ function decodePath(pathname) {
   }
 }
 
+function parseNonNegativeInt(value, fallback) {
+  if (value === undefined || value === null || value === '') return fallback
+  const parsed = Number.parseInt(String(value), 10)
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback
+}
+
+function normalizeHost(hostHeader, protocol) {
+  const raw = String(hostHeader ?? '').split(',')[0].trim().toLowerCase()
+  if (!raw) return ''
+  try {
+    const parsed = new URL(`${protocol === 'https:' ? 'https' : 'http'}://${raw}`)
+    return parsed.host.toLowerCase()
+  } catch {
+    return ''
+  }
+}
+
+function parseNodeRequestUrl(req) {
+  const raw = req.url ?? '/'
+  if (raw.startsWith('//') || raw.includes('\0')) return null
+  const forwardedProto = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim().toLowerCase()
+  const proto = forwardedProto === 'https' || Boolean(req.socket?.encrypted) ? 'https' : 'http'
+  const rawHost = String(req.headers.host ?? 'localhost').trim()
+  if (!rawHost || /[\s/@\\]/.test(rawHost)) return null
+  try {
+    if (raw.startsWith('/')) {
+      return new URL(`${proto}://${rawHost}${raw}`)
+    }
+    return new URL(raw)
+  } catch {
+    return null
+  }
+}
+
+function sanitizeRedirectUrl(candidate, fallbackItem) {
+  try {
+    const parsed = new URL(String(candidate ?? ''))
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.href
+    }
+  } catch {
+    // Fall through to city-center fallback.
+  }
+  try {
+    return new URL(buildMapLink({ ...fallbackItem, address: '' })).href
+  } catch {
+    return 'https://map.baidu.com/'
+  }
+}
+
 /**
- * @param {{dbPath?: string, frontendDir?: string, backupDir?: string, backupIntervalMs?: number, backupKeepDays?: number}} options
+ * Validate that the SQLite database matches the v2 schema before serving requests
+ * (prevents opaque runtime 500s on unmigrated VPS databases).
+ */
+export function verifyDatabaseSchema(dbPath) {
+  const db = new DatabaseSync(dbPath, { readOnly: true })
+  try {
+    db.exec('PRAGMA busy_timeout = 5000')
+    const existingObjects = new Set(
+      db.prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')").all().map((row) => row.name),
+    )
+    const missingTables = REQUIRED_TABLES.filter((name) => !existingObjects.has(name))
+    const missingViews = existingObjects.has('shop_stats') ? [] : ['shop_stats']
+
+    let missingStatsCols = []
+    if (existingObjects.has('shop_stats')) {
+      const cols = new Set(db.prepare('PRAGMA table_info(shop_stats)').all().map((row) => row.name))
+      missingStatsCols = REQUIRED_SHOP_STATS_COLUMNS.filter((col) => !cols.has(col))
+    }
+
+    if (missingTables.length > 0 || missingViews.length > 0 || missingStatsCols.length > 0) {
+      const details = []
+      if (missingTables.length > 0) details.push(`缺少表：${missingTables.join(', ')}`)
+      if (missingViews.length > 0) details.push(`缺少视图：${missingViews.join(', ')}`)
+      if (missingStatsCols.length > 0) details.push(`shop_stats 视图缺少列：${missingStatsCols.join(', ')}`)
+      const error = new Error(
+        `运行库 Schema 版本不兼容（${dbPath}）：${details.join('；')}。`
+        + '请先依次运行 `pnpm migrate:votes`、`pnpm migrate:reviews`、`pnpm migrate:wechat`、`pnpm migrate:source-reviews` 升级现有数据库后再启动服务；如果是全新空库请运行 `pnpm build:db`。',
+      )
+      error.code = 'schema_outdated'
+      throw error
+    }
+  } finally {
+    db.close()
+  }
+}
+
+/**
+ * @param {{dbPath?: string, frontendDir?: string, backupDir?: string, backupIntervalMs?: number, backupKeepDays?: number, mapResolver?: Function, wechatClient?: object, publicOrigin?: string}} options
  * @returns {import('node:http').Server}
  */
 export function createServer(options = {}) {
   const dbPath = options.dbPath ?? process.env.SZMS_DB_PATH ?? DEFAULT_DB_PATH
   const frontendDir = resolve(options.frontendDir ?? process.env.SZMS_FRONTEND_DIR ?? DEFAULT_FRONTEND_DIR)
   const backupDir = options.backupDir ?? process.env.SZMS_BACKUP_DIR
-  const backupKeepDays = options.backupKeepDays ?? (Number.parseInt(process.env.SZMS_BACKUP_KEEP_DAYS ?? '30', 10) || 30)
+  const backupKeepDays = options.backupKeepDays !== undefined
+    ? parseNonNegativeInt(options.backupKeepDays, 30)
+    : parseNonNegativeInt(process.env.SZMS_BACKUP_KEEP_DAYS, 30)
   const backupIntervalHours = options.backupIntervalMs !== undefined
     ? null
     : Number.parseFloat(process.env.SZMS_BACKUP_INTERVAL_HOURS ?? '24')
@@ -94,10 +217,9 @@ export function createServer(options = {}) {
   if (!existsSync(dbPath)) {
     throw new Error(`数据库不存在：${dbPath}。请先在项目根目录运行 pnpm build:db。`)
   }
+  verifyDatabaseSchema(dbPath)
   const community = createCommunityStore(dbPath)
   const repository = createRepository(dbPath)
-  // Warm the small metadata/stats read caches so the first visitor does not pay
-  // for the full aggregation pass after every server deploy or restart.
   repository.getMeta()
   repository.getStats()
   const mapResolver = options.mapResolver ?? createBaiduMapResolver()
@@ -112,26 +234,28 @@ export function createServer(options = {}) {
     },
   })
 
-  async function sendJson(res, status, body, headOnly = false) {
+  async function sendJson(res, status, body, headOnly = false, extraHeaders = null) {
     const payload = Buffer.from(JSON.stringify(body))
     res.writeHead(status, {
       ...SECURITY_HEADERS,
       'Content-Type': 'application/json; charset=utf-8',
       'Content-Length': payload.length,
       'Cache-Control': 'no-store',
+      ...(extraHeaders || {}),
     })
     if (headOnly) res.end()
     else res.end(payload)
   }
 
-  function sendText(res, status, text) {
+  function sendText(res, status, text, headOnly = false) {
     const payload = Buffer.from(text)
     res.writeHead(status, {
       ...SECURITY_HEADERS,
       'Content-Type': 'text/plain; charset=utf-8',
       'Content-Length': payload.length,
     })
-    res.end(payload)
+    if (headOnly) res.end()
+    else res.end(payload)
   }
 
   function sendRedirect(res, location) {
@@ -183,17 +307,17 @@ export function createServer(options = {}) {
     return true
   }
 
-
   function apiError(status, code, message) {
     const error = new Error(message)
     error.status = status
     error.code = code
+    error.expose = true
     return error
   }
 
   function parseCookies(req) {
     const header = req.headers.cookie ?? ''
-    const cookies = {}
+    const cookies = Object.create(null)
     for (const part of header.split(';')) {
       const index = part.indexOf('=')
       if (index < 0) continue
@@ -209,7 +333,7 @@ export function createServer(options = {}) {
   }
 
   function requestIsSecure(req) {
-    const proto = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim()
+    const proto = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim().toLowerCase()
     return proto === 'https' || Boolean(req.socket?.encrypted)
   }
 
@@ -239,12 +363,13 @@ export function createServer(options = {}) {
     return parts.join('; ')
   }
 
-  function publicOrigin(req) {
+  function publicOrigin(req, url) {
     const configured = options.publicOrigin ?? process.env.SZMS_PUBLIC_ORIGIN
     if (configured) return String(configured).replace(/\/+$/, '')
-    const proto = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim()
-      || (req.socket?.encrypted ? 'https' : 'http')
-    return `${proto}://${req.headers.host}`
+    const proto = requestIsSecure(req) ? 'https' : 'http'
+    const rawHost = req.headers['x-forwarded-host'] || req.headers.host || url.host
+    const host = normalizeHost(rawHost, `${proto}:`) || url.host
+    return `${proto}://${host}`
   }
 
   function redirectAuthError(res, code) {
@@ -284,6 +409,10 @@ export function createServer(options = {}) {
       const identity = await wechatClient.exchangeCode({ channel: oauth.channel, code })
       if (oauth.mode === 'bind') {
         const viewer = currentUser(req)
+        if (!viewer || viewer.id !== oauth.userId) {
+          redirectAuthError(res, 'bind_session_mismatch')
+          return
+        }
         community.bindWechatIdentity({
           userId: viewer.id,
           channel: oauth.channel,
@@ -327,23 +456,34 @@ export function createServer(options = {}) {
     return user
   }
 
-  function requireCsrf(req) {
+  function requireCsrf(req, url) {
     if (req.headers['x-szms-csrf'] !== '1') {
       throw apiError(403, 'csrf_failed', '请求缺少同源校验标记')
     }
     const origin = req.headers.origin
     if (origin) {
-      let originHost = ''
-      try { originHost = new URL(origin).host } catch { /* invalid origin */ }
-      if (!originHost || originHost !== req.headers.host) {
+      let parsedOrigin = null
+      try {
+        parsedOrigin = new URL(origin)
+      } catch {
+        parsedOrigin = null
+      }
+      if (!parsedOrigin || (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:')) {
+        throw apiError(403, 'origin_mismatch', '请求来源不匹配')
+      }
+      const proto = requestIsSecure(req) ? 'https:' : 'http:'
+      const rawHost = req.headers['x-forwarded-host'] || req.headers.host || url.host
+      const expectedHost = normalizeHost(rawHost, proto)
+      if (!expectedHost || parsedOrigin.host.toLowerCase() !== expectedHost) {
         throw apiError(403, 'origin_mismatch', '请求来源不匹配')
       }
     }
   }
 
   async function readJsonBody(req) {
-    const type = String(req.headers['content-type'] ?? '').toLowerCase()
-    if (!type.startsWith('application/json')) {
+    const rawType = String(req.headers['content-type'] ?? '')
+    const mediaType = rawType.split(';')[0].trim().toLowerCase()
+    if (mediaType !== 'application/json') {
       throw apiError(415, 'unsupported_media_type', '请求体必须是 JSON')
     }
     const chunks = []
@@ -354,11 +494,16 @@ export function createServer(options = {}) {
       chunks.push(chunk)
     }
     if (chunks.length === 0) return {}
+    let parsed
     try {
-      return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+      parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
     } catch {
       throw apiError(400, 'invalid_json', '请求体不是有效的 JSON')
     }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw apiError(400, 'invalid_json', '请求体必须是 JSON 对象')
+    }
+    return parsed
   }
 
   async function handleApi(req, res, url, pathname) {
@@ -375,6 +520,12 @@ export function createServer(options = {}) {
       return true
     }
     if (pathname === '/api/auth/wechat/callback') {
+      if (headOnly) {
+        await sendJson(res, 405, {
+          error: { code: 'method_not_allowed', message: '微信回调只支持 GET' },
+        }, true, { Allow: 'GET' })
+        return true
+      }
       await handleWechatCallback(req, res, url)
       return true
     }
@@ -406,6 +557,14 @@ export function createServer(options = {}) {
       return true
     }
     if (pathname === '/api/health') {
+      if (!repository.ping()) {
+        await sendJson(res, 503, {
+          ok: false,
+          service: 'szms',
+          error: { code: 'db_unavailable', message: '数据库不可用' },
+        }, headOnly)
+        return true
+      }
       await sendJson(res, 200, { ok: true, service: 'szms', time: new Date().toISOString() }, headOnly)
       return true
     }
@@ -462,7 +621,7 @@ export function createServer(options = {}) {
   }
 
   async function handleApiPost(req, res, url, pathname) {
-    requireCsrf(req)
+    requireCsrf(req, url)
 
     if (pathname === '/api/auth/logout') {
       const token = sessionToken(req)
@@ -471,8 +630,6 @@ export function createServer(options = {}) {
       await sendJson(res, 200, { ok: true })
       return
     }
-
-    const body = await readJsonBody(req)
 
     const reviewWithdrawMatch = pathname.match(/^\/api\/shops\/([^/]+)\/review\/withdraw$/)
     if (reviewWithdrawMatch) {
@@ -489,6 +646,7 @@ export function createServer(options = {}) {
       const user = requireUser(req)
       const id = decodePath(shopReviewMatch[1])
       if (id === null) throw apiError(400, 'bad_request', '无效的店铺编号')
+      const body = await readJsonBody(req)
       const review = community.saveShopReview({
         userId: user.id,
         shopId: id,
@@ -503,6 +661,7 @@ export function createServer(options = {}) {
       const admin = requireUser(req, ['admin'])
       const id = decodePath(reviewVisibilityMatch[1])
       if (id === null) throw apiError(400, 'bad_request', '无效的评价编号')
+      const body = await readJsonBody(req)
       const review = community.setReviewVisibility({
         actorUserId: admin.id,
         reviewId: id,
@@ -517,6 +676,7 @@ export function createServer(options = {}) {
       const user = requireUser(req)
       const id = decodePath(voteMatch[1])
       if (id === null) throw apiError(400, 'bad_request', '无效的推荐编号')
+      const body = await readJsonBody(req)
       const result = community.toggleRecommendationVote({
         userId: user.id,
         recommendationId: id,
@@ -527,6 +687,7 @@ export function createServer(options = {}) {
     }
 
     if (pathname === '/api/auth/wechat/start') {
+      const body = await readJsonBody(req)
       const channel = String(body.channel ?? '')
       const mode = body.mode === 'bind' ? 'bind' : 'login'
       if (body.mode !== undefined && mode !== body.mode) {
@@ -551,10 +712,10 @@ export function createServer(options = {}) {
         inviteId: invite?.inviteId ?? null,
         ttlSeconds: OAUTH_STATE_SECONDS,
       })
-      const redirectUri = `${publicOrigin(req)}/api/auth/wechat/callback`
-      const url = wechatClient.authorizationUrl({ channel, state: state.state, redirectUri })
+      const redirectUri = `${publicOrigin(req, url)}/api/auth/wechat/callback`
+      const authUrl = wechatClient.authorizationUrl({ channel, state: state.state, redirectUri })
       res.setHeader('Set-Cookie', oauthStateCookie(req, state.state, OAUTH_STATE_SECONDS))
-      await sendJson(res, 200, { url })
+      await sendJson(res, 200, { url: authUrl })
       return
     }
 
@@ -588,12 +749,14 @@ export function createServer(options = {}) {
       const admin = requireUser(req, ['admin'])
       const id = decodePath(userRoleMatch[1])
       if (id === null) throw apiError(400, 'bad_request', '无效的用户编号')
+      const body = await readJsonBody(req)
       const user = community.updateUserRole({ actorUserId: admin.id, userId: id, role: body.role })
       await sendJson(res, 200, { user })
       return
     }
 
     if (pathname === '/api/auth/login') {
+      const body = await readJsonBody(req)
       const session = community.loginWithCode(body.code)
       if (!session) throw apiError(401, 'invalid_invite', '邀请码无效或已失效')
       res.setHeader('Set-Cookie', sessionCookie(req, session.token, SESSION_MAX_AGE_SECONDS))
@@ -603,6 +766,7 @@ export function createServer(options = {}) {
 
     if (pathname === '/api/admin/users') {
       const admin = requireUser(req, ['admin'])
+      const body = await readJsonBody(req)
       const created = community.createUserWithCode({
         displayName: body.displayName,
         role: body.role || 'member',
@@ -616,6 +780,7 @@ export function createServer(options = {}) {
 
     if (pathname === '/api/submissions') {
       const user = requireUser(req)
+      const body = await readJsonBody(req)
       const submission = community.createSubmission({
         submitterUserId: user.id,
         kind: body.kind,
@@ -630,6 +795,7 @@ export function createServer(options = {}) {
       const reviewer = requireUser(req, ['reviewer', 'admin'])
       const id = decodePath(reviewMatch[1])
       if (id === null) throw apiError(400, 'bad_request', '无效的投稿编号')
+      const body = await readJsonBody(req)
       const result = community.reviewSubmission({
         submissionId: id,
         reviewerUserId: reviewer.id,
@@ -646,13 +812,13 @@ export function createServer(options = {}) {
   async function handleStatic(req, res, pathname, headOnly) {
     const decoded = decodePath(pathname)
     if (decoded === null || decoded.includes('\0')) {
-      sendText(res, 400, 'Bad request')
+      sendText(res, 400, 'Bad request', headOnly)
       return
     }
     const relativePath = decoded === '/' ? 'index.html' : decoded.replace(/^\/+/, '')
     const candidate = resolve(frontendDir, relativePath)
     if (!isInside(frontendDir, candidate)) {
-      sendText(res, 403, 'Forbidden')
+      sendText(res, 403, 'Forbidden', headOnly)
       return
     }
 
@@ -663,18 +829,16 @@ export function createServer(options = {}) {
       if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') throw error
     }
 
-    // SPA routes (for example /explore or /place/<id>) fall back to the shell.
-    // A missing file with an extension is an asset error, not a route.
     if (extname(decoded)) {
-      sendText(res, 404, 'Not found')
+      sendText(res, 404, 'Not found', headOnly)
       return
     }
     try {
       const served = await sendFile(req, res, resolve(frontendDir, 'index.html'), headOnly)
-      if (!served) sendText(res, 404, 'Not found')
+      if (!served) sendText(res, 404, 'Not found', headOnly)
     } catch (error) {
       if (error?.code === 'ENOENT') {
-        sendText(res, 404, 'Not found')
+        sendText(res, 404, 'Not found', headOnly)
         return
       }
       throw error
@@ -682,18 +846,21 @@ export function createServer(options = {}) {
   }
 
   const server = createHttpServer(async (req, res) => {
+    const method = (req.method ?? 'GET').toUpperCase()
+    const headOnly = method === 'HEAD'
     try {
-      const url = new URL(req.url ?? '/', 'http://localhost')
+      const url = parseNodeRequestUrl(req)
+      if (!url) {
+        sendText(res, 400, 'Bad request', headOnly)
+        return
+      }
       const isApi = url.pathname === '/api' || url.pathname.startsWith('/api/')
-      const method = req.method ?? 'GET'
       const allowed = method === 'GET' || method === 'HEAD' || (isApi && method === 'POST')
       if (!allowed) {
-        res.writeHead(405, {
-          ...SECURITY_HEADERS,
-          Allow: 'GET, HEAD, POST',
-          'Content-Type': 'application/json; charset=utf-8',
-        })
-        res.end(JSON.stringify({ error: { code: 'method_not_allowed', message: '只支持 GET / HEAD / POST' } }))
+        const allow = isApi ? 'GET, HEAD, POST' : 'GET, HEAD'
+        await sendJson(res, 405, {
+          error: { code: 'method_not_allowed', message: isApi ? '只支持 GET / HEAD / POST' : '只支持 GET / HEAD' },
+        }, headOnly, { Allow: allow })
         return
       }
       if (isApi) {
@@ -704,16 +871,16 @@ export function createServer(options = {}) {
       if (mapMatch) {
         const id = decodePath(mapMatch[1])
         if (id === null) {
-          sendText(res, 400, 'Bad request')
+          sendText(res, 400, 'Bad request', headOnly)
           return
         }
         const found = repository.getItem(id)
         if (!found) {
-          sendText(res, 404, 'Not found')
+          sendText(res, 404, 'Not found', headOnly)
           return
         }
         let target = buildMapLink(found.item)
-        if (!hasExplicitMapLink(found.item)) {
+        if (!hasExplicitMapLink(found.item) && !headOnly) {
           try {
             const place = await mapResolver(found.item)
             if (place) target = buildCenteredMapLink(found.item, place)
@@ -721,23 +888,24 @@ export function createServer(options = {}) {
             console.error('[szms] map resolve failed:', error?.message ?? error)
           }
         }
-        sendRedirect(res, target)
+        sendRedirect(res, sanitizeRedirectUrl(target, found.item))
         return
       }
-      await handleStatic(req, res, url.pathname, method === 'HEAD')
+      await handleStatic(req, res, url.pathname, headOnly)
     } catch (error) {
-      const known = Number.isInteger(error?.status) && error.status >= 400 && error.status < 600
+      const known = Number.isInteger(error?.status)
+        && ((error.status >= 400 && error.status < 500) || (error.expose === true && error.status >= 500 && error.status < 600))
       if (!res.headersSent) {
         if (known) {
           await sendJson(res, error.status, {
             error: { code: error.code || 'request_error', message: error.message || '请求失败' },
-          }, req.method === 'HEAD')
+          }, headOnly)
         } else {
           console.error('[szms] request failed:', error)
           if (req.url?.startsWith('/api')) {
-            await sendJson(res, 500, { error: { code: 'internal_error', message: '服务器内部错误' } }, false)
+            await sendJson(res, 500, { error: { code: 'internal_error', message: '服务器内部错误' } }, headOnly)
           } else {
-            sendText(res, 500, 'Internal server error')
+            sendText(res, 500, 'Internal server error', headOnly)
           }
         }
       } else {
@@ -781,6 +949,9 @@ if (invokedDirectly) {
     console.log(`szms listening on http://${host}:${port}`)
   })
   for (const signal of ['SIGINT', 'SIGTERM']) {
-    process.on(signal, () => server.close(() => process.exit(0)))
+    process.on(signal, () => {
+      server.closeIdleConnections?.()
+      server.close(() => process.exit(0))
+    })
   }
 }
