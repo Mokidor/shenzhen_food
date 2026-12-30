@@ -472,3 +472,120 @@ test('serves SPA shell, ETag/304 static caching, blocks Cloudflare control files
   })
   assert.equal(protoRelStatus, 400)
 })
+
+test('bootstrap matches 4 endpoints verbatim, public APIs emit ETag/304 + br/gzip, and catalog-cache equals SQL repository across all queries', async () => {
+  const { brotliDecompressSync, gunzipSync } = await import('node:zlib')
+  const { createRepository } = await import('../src/repository.mjs')
+  const { createNodeSqliteAdapter } = await import('../src/node-sqlite-adapter.mjs')
+  const { createAsyncRepository } = await import('../src/repository-core.mjs')
+
+  // 1) /api/bootstrap matches /api/meta + /api/stats + /api/tips + /api/warnings verbatim.
+  const [boot, meta, stats, tips, warnings] = await Promise.all([
+    get('/api/bootstrap'),
+    get('/api/meta'),
+    get('/api/stats'),
+    get('/api/tips'),
+    get('/api/warnings'),
+  ])
+  assert.equal(boot.response.status, 200)
+  assert.deepEqual(boot.body, {
+    meta: meta.body,
+    stats: stats.body,
+    tips: tips.body,
+    warnings: warnings.body,
+  })
+
+  // 2) Anonymous public APIs emit ETag, Vary, Cache-Control and support 304 Not Modified.
+  for (const path of ['/api/bootstrap', '/api/meta', '/api/stats', '/api/items', `/api/items/${encodeURIComponent(ANCHOR.oldRecId)}`, `/api/suggest?q=${encodeURIComponent(ANCHOR.shopQuery)}`, '/api/warnings', '/api/tips', '/api/shop-options']) {
+    const first = await fetch(`${baseUrl}${path}`)
+    assert.equal(first.status, 200, `${path} status`)
+    const etag = first.headers.get('etag')
+    assert.ok(etag, `${path} must return ETag`)
+    assert.match(first.headers.get('cache-control') ?? '', /public/i)
+    assert.match(first.headers.get('vary') ?? '', /Cookie/i)
+    const reval = await fetch(`${baseUrl}${path}`, { headers: { 'If-None-Match': etag } })
+    assert.equal(reval.status, 304, `${path} must return 304 on matching If-None-Match`)
+    assert.equal((await reval.arrayBuffer()).byteLength, 0)
+  }
+
+  // 3) Brotli and gzip compression work cleanly on Node HTTP for both API JSON and static assets.
+  const rawHttpGet = (path, headers = {}) => new Promise((resolveReq, rejectReq) => {
+    const req = http.request({ host: '127.0.0.1', port, path, method: 'GET', headers }, (res) => {
+      const chunks = []
+      res.on('data', (c) => chunks.push(c))
+      res.on('end', () => resolveReq({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }))
+    })
+    req.on('error', rejectReq)
+    req.end()
+  })
+
+  const plainBoot = await rawHttpGet('/api/bootstrap')
+  const brBoot = await rawHttpGet('/api/bootstrap', { 'Accept-Encoding': 'br, gzip' })
+  const gzBoot = await rawHttpGet('/api/bootstrap', { 'Accept-Encoding': 'gzip' })
+  assert.equal(brBoot.status, 200)
+  assert.equal(brBoot.headers['content-encoding'], 'br')
+  assert.ok(brBoot.body.byteLength < plainBoot.body.byteLength)
+  assert.deepEqual(JSON.parse(brotliDecompressSync(brBoot.body).toString('utf8')), boot.body)
+  assert.equal(gzBoot.status, 200)
+  assert.equal(gzBoot.headers['content-encoding'], 'gzip')
+  assert.deepEqual(JSON.parse(gunzipSync(gzBoot.body).toString('utf8')), boot.body)
+
+  const brIndex = await rawHttpGet('/', { 'Accept-Encoding': 'br' })
+  assert.equal(brIndex.status, 200)
+  assert.equal(brIndex.headers['content-encoding'], 'br')
+  assert.match(brotliDecompressSync(brIndex.body).toString('utf8'), /深圳焚诀/)
+
+  // 4) Full semantic equivalence between pre-indexed catalog-cache and legacy direct-SQL repository.
+  const testDbPath = join(tmpDir, 'test.sqlite')
+  const sqlRepo = createRepository(testDbPath)
+  const adapter = createNodeSqliteAdapter(testDbPath, { readOnly: true })
+  const asyncRepo = createAsyncRepository(adapter)
+  try {
+    assert.deepEqual(await asyncRepo.getMeta(), sqlRepo.getMeta())
+    assert.deepEqual(await asyncRepo.getStats(), sqlRepo.getStats())
+    assert.deepEqual(await asyncRepo.listTips(), sqlRepo.listTips())
+    assert.deepEqual(await asyncRepo.listWarnings(''), sqlRepo.listWarnings(''))
+    assert.deepEqual(await asyncRepo.listWarnings(ANCHOR.warnedQuery), sqlRepo.listWarnings(ANCHOR.warnedQuery))
+    assert.deepEqual(await asyncRepo.listShopOptions(), sqlRepo.listShopOptions())
+
+    for (const sort of ['default', 'likes', 'praise', 'feedback', 'criticism', 'name', 'toString']) {
+      assert.deepEqual(
+        await asyncRepo.listItems({ sort, page: 1, pageSize: 24 }),
+        sqlRepo.listItems({ sort, page: 1, pageSize: 24 }),
+        `listItems sort=${sort} must match direct SQL`,
+      )
+    }
+    assert.deepEqual(
+      await asyncRepo.listItems({ q: ANCHOR.shopQuery, page: 1, pageSize: 12 }),
+      sqlRepo.listItems({ q: ANCHOR.shopQuery, page: 1, pageSize: 12 }),
+    )
+    assert.deepEqual(
+      await asyncRepo.listItems({ category: 'food', district: ANCHOR.singleDistrict, page: 1, pageSize: 12 }),
+      sqlRepo.listItems({ category: 'food', district: ANCHOR.singleDistrict, page: 1, pageSize: 12 }),
+    )
+    assert.deepEqual(
+      await asyncRepo.listItems({ recommender: ANCHOR.oldRecRecommender }),
+      sqlRepo.listItems({ recommender: ANCHOR.oldRecRecommender }),
+    )
+    assert.deepEqual(
+      await asyncRepo.getItem(ANCHOR.oldRecId),
+      sqlRepo.getItem(ANCHOR.oldRecId),
+    )
+    assert.deepEqual(
+      await asyncRepo.getItem(ANCHOR.brandMergedId),
+      sqlRepo.getItem(ANCHOR.brandMergedId),
+    )
+    assert.deepEqual(
+      await asyncRepo.suggest(ANCHOR.shopQuery, 6),
+      sqlRepo.suggest(ANCHOR.shopQuery, 6),
+    )
+    assert.deepEqual(
+      await asyncRepo.suggest(ANCHOR.multiDishOne, 6),
+      sqlRepo.suggest(ANCHOR.multiDishOne, 6),
+    )
+  } finally {
+    sqlRepo.close()
+    asyncRepo.close()
+  }
+})
+

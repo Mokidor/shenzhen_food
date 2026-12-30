@@ -6,6 +6,7 @@
  * statements (zero BEGIN IMMEDIATE / COMMIT / ROLLBACK / PRAGMA).
  */
 import { newId, newInviteCode, newSessionToken, sha256Hex } from './crypto.mjs'
+import { BUMP_CATALOG_VERSION_STMT } from './catalog-cache.mjs'
 import {
   LIST_USERS_SQL,
   ROLES,
@@ -659,6 +660,7 @@ export function createAsyncCommunityStore(adapter) {
           params: [row.id],
           mode: 'all',
         },
+        BUMP_CATALOG_VERSION_STMT,
       ])
 
       if (claimRes.changes === 0) {
@@ -773,6 +775,7 @@ export function createAsyncCommunityStore(adapter) {
           params: [row.id],
           mode: 'all',
         },
+        BUMP_CATALOG_VERSION_STMT,
       ])
 
       if (claimRes.changes === 0) {
@@ -885,6 +888,7 @@ export function createAsyncCommunityStore(adapter) {
           params: [row.id],
           mode: 'all',
         },
+        BUMP_CATALOG_VERSION_STMT,
       ])
 
       if (claimRes.changes === 0) {
@@ -943,6 +947,7 @@ export function createAsyncCommunityStore(adapter) {
         params: [shopId, userId],
         mode: 'all',
       },
+      BUMP_CATALOG_VERSION_STMT,
     ])
     const saved = readRes.results[0]
     if (!saved) throwFail(404, 'not_found', '找不到这家店铺，或这家店铺没有评价入口')
@@ -951,10 +956,14 @@ export function createAsyncCommunityStore(adapter) {
 
   async function withdrawShopReview({ userId, shopId }) {
     await requireActiveUser(userId)
-    const result = await adapter.run(
-      'DELETE FROM shop_reviews WHERE user_id = ? AND shop_id = ?',
-      [userId, shopId],
-    )
+    const [result] = await adapter.batch([
+      {
+        sql: 'DELETE FROM shop_reviews WHERE user_id = ? AND shop_id = ?',
+        params: [userId, shopId],
+        mode: 'run',
+      },
+      BUMP_CATALOG_VERSION_STMT,
+    ])
     return { withdrawn: result.changes > 0 }
   }
 
@@ -1024,6 +1033,7 @@ export function createAsyncCommunityStore(adapter) {
           ],
           mode: 'run',
         },
+        BUMP_CATALOG_VERSION_STMT,
       ])
     }
     return findReviewWithUser(reviewId)
@@ -1440,6 +1450,7 @@ export function createAsyncCommunityStore(adapter) {
         params: [target.shop_id],
         mode: 'all',
       },
+      BUMP_CATALOG_VERSION_STMT,
     ])
 
     const shopCounts = shopStatsBatch.results[0]
@@ -1468,8 +1479,8 @@ export function createAsyncCommunityStore(adapter) {
     const shop = await adapter.first(`
       SELECT s.id
       FROM shops s
-      JOIN shop_stats st ON st.shop_id = s.id
-      WHERE s.id = ? AND s.status = 'active' AND st.recommendation_count > 0
+      WHERE s.id = ? AND s.status = 'active'
+        AND EXISTS (SELECT 1 FROM recommendations r WHERE r.shop_id = s.id AND r.status = 'published')
     `, [shopId])
     if (!shop) throwFail(404, 'not_found', '找不到这家店铺，或这家店铺没有打卡入口')
 
@@ -1490,8 +1501,9 @@ export function createAsyncCommunityStore(adapter) {
             INSERT INTO shop_checkins(actor_key, shop_id, user_id, created_at)
             SELECT ?, ?, ?, ?
             WHERE EXISTS (
-              SELECT 1 FROM shops s JOIN shop_stats st ON st.shop_id = s.id
-              WHERE s.id = ? AND s.status = 'active' AND st.recommendation_count > 0
+              SELECT 1 FROM shops s
+              WHERE s.id = ? AND s.status = 'active'
+                AND EXISTS (SELECT 1 FROM recommendations r WHERE r.shop_id = s.id AND r.status = 'published')
             )
             ON CONFLICT(actor_key, shop_id) DO NOTHING
           `,
@@ -1503,6 +1515,7 @@ export function createAsyncCommunityStore(adapter) {
       writeStmt,
       { sql: 'SELECT 1 AS checked FROM shop_checkins WHERE actor_key = ? AND shop_id = ?', params: [actor.actorKey, shopId], mode: 'all' },
       { sql: `${SHOP_STATS_FOR_FEEDBACK_SQL} AND s.status = 'active' AND st.recommendation_count > 0`, params: [shopId], mode: 'all' },
+      BUMP_CATALOG_VERSION_STMT,
     ])
 
     const after = statsBatch.results[0]
