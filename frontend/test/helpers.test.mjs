@@ -364,6 +364,35 @@ test('frontend api.js SWR cache seeds from /api/bootstrap, deduplicates in-fligh
     assert.equal(metaAfterWrite.totals.items, 276)
     assert.equal(calls.at(-1).url, '/api/meta')
     assert.equal(calls.at(-1).cache, 'no-cache')
+
+    // 5) suggest & adminTriggerSync preserve limit/body and handle AbortSignal properly.
+    const acSuggest = new AbortController()
+    const acSync = new AbortController()
+    const suggestLog = []
+    const origForSig = globalThis.fetch
+    globalThis.fetch = async (url, init = {}) => {
+      suggestLog.push({ url, method: init.method ?? 'GET', body: init.body, signal: init.signal })
+      if (url.startsWith('/api/suggest')) {
+        return new Promise(() => {})
+      }
+      return new Response(JSON.stringify({ status: 'unchanged' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+    try {
+      const suggestPending = api.suggest('潮汕', 6, { signal: acSuggest.signal })
+      acSuggest.abort()
+      await assert.rejects(suggestPending, (err) => err?.name === 'AbortError')
+      await api.adminTriggerSync({}, { signal: acSync.signal })
+      assert.equal(suggestLog[0].url, '/api/suggest?q=%E6%BD%AE%E6%B1%95&limit=6')
+      assert.equal(suggestLog[1].url, '/api/admin/sync')
+      assert.equal(suggestLog[1].method, 'POST')
+      assert.equal(suggestLog[1].body, '{}')
+      assert.equal(suggestLog[1].signal, acSync.signal)
+    } finally {
+      globalThis.fetch = origForSig
+    }
   } finally {
     globalThis.fetch = origFetch
     api.clearCache()
