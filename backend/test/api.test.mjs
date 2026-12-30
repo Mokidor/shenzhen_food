@@ -391,6 +391,11 @@ test('suggestions and stats are built from the same normalized shop data', async
   assert.equal(stats.body.totals.warningGroups, meta.totals.warningGroups)
   assert.equal(stats.body.totals.siteLikes, 0)
   assert.equal(stats.body.totals.siteDislikes, 0)
+  assert.equal(stats.body.totals.siteCheckins, 0)
+  assert.ok(stats.body.topLiked.length > 0)
+  for (const item of stats.body.topLiked) {
+    assert.equal(item.checkedIn, false)
+  }
 })
 
 test('serves SPA shell, ETag/304, rejects bad URLs/HEAD/405/POST-404-before-JSON and checks schema on startup', async () => {
@@ -450,10 +455,10 @@ test('serves SPA shell, ETag/304, rejects bad URLs/HEAD/405/POST-404-before-JSON
   const badDbPath = join(tmpDir, 'outdated.sqlite')
   buildV2Database({ sourcePath, dbPath: badDbPath })
   const badDb = new DatabaseSync(badDbPath)
-  badDb.exec('DROP TABLE shop_reviews')
+  badDb.exec('DROP VIEW shop_stats; DROP TABLE shop_checkins; DROP TABLE guest_recommendation_votes;')
   badDb.close()
   assert.throws(
     () => createServer({ dbPath: badDbPath, frontendDir }),
-    (err) => err?.code === 'schema_outdated' && /migrate:/.test(err.message),
+    (err) => err?.code === 'schema_outdated' && /migrate:all/.test(err.message),
   )
 })

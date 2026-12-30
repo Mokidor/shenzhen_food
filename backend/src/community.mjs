@@ -1,30 +1,49 @@
 /**
- * Writable community/auth store for the v2 database (upstream 23-table schema with bug fixes).
+ * Writable community/auth/feedback/reviews/WeChat store for the v2 database.
  *
- * The read repository stays read-only. This module owns accounts, invite-code
- * sessions and the submission/review workflow. Every state-changing operation
- * uses a SQLite transaction and keeps review decisions in moderation_log.
+ * Exports:
+ * - `createCommunityStore(dbPath)`: synchronous Node SQLite store (kept for full
+ *   backwards compatibility with existing scripts and tests).
+ * - `createAsyncCommunityStore(adapter)`: re-exported from `./community-core.mjs`
+ *   for Cloudflare D1 and async Node SQLite usage.
  */
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 
+import {
+  LIST_USERS_SQL,
+  ROLES,
+  SESSION_DAYS,
+  SHOP_STATS_FOR_FEEDBACK_SQL,
+  WECHAT_CHANNELS,
+  cleanText,
+  feedbackCountForRecommendation,
+  hasRecommendationContent,
+  isNotExpired,
+  isSessionActive,
+  matchKey,
+  normalizeRecommendationInput,
+  nowIso,
+  parsePayload,
+  parseVoteValue,
+  publicUser,
+  requiredText,
+  reviewFromRow,
+  searchTextForNewShop,
+  searchTextForRecommendation,
+  submissionFromRow,
+  submissionQuery,
+  throwFail,
+  userWithInviteFromJoinedRow,
+  validateExpiryInput,
+  validateNewShopPayload,
+  validateRecommendationPayload,
+  validateReportTargetKind,
+  validateReviewContent,
+  validateUserCreateInput,
+} from './community-shared.mjs'
+
 export { createAsyncCommunityStore } from './community-core.mjs'
-
-const ROLES = new Set(['member', 'reviewer', 'admin'])
-const WECHAT_CHANNELS = new Set(['service_account', 'website_app'])
-const CATEGORIES = new Set(['food', 'drink', 'snack', 'entertainment'])
-const CATEGORY_LABELS = Object.freeze({
-  food: '美食',
-  drink: '饮品 甜品',
-  snack: '零食饮料',
-  entertainment: '休闲娱乐',
-})
-const REPORT_TARGETS = new Set(['shop', 'brand', 'area'])
-const SESSION_DAYS = 30
-
-function nowIso() {
-  return new Date().toISOString()
-}
 
 function hashSecret(value) {
   return createHash('sha256').update(String(value)).digest('hex')
@@ -42,174 +61,7 @@ function newId(prefix) {
   return `${prefix}-${randomUUID()}`
 }
 
-function normalizeText(value) {
-  return String(value ?? '').normalize('NFKC').toLowerCase()
-}
-
-function matchKey(value) {
-  return String(value ?? '')
-    .normalize('NFKC')
-    .toLowerCase()
-    .replace(/[\s·•.,，。;；:：'"“”‘’()（）[\]【】\-_—/\\]/g, '')
-}
-
-function cleanText(value, max = 4000) {
-  if (typeof value !== 'string' && !(typeof value === 'number' && Number.isFinite(value))) {
-    return null
-  }
-  const text = String(value).trim()
-  return text ? text.slice(0, max) : null
-}
-
-function requiredText(value, message, max = 4000) {
-  const text = cleanText(value, max)
-  if (!text) fail(400, 'invalid_payload', message)
-  return text
-}
-
-function stringList(value, maxItems = 50, maxLength = 4000) {
-  if (Array.isArray(value)) {
-    return value.map((entry) => cleanText(entry, maxLength)).filter(Boolean).slice(0, maxItems)
-  }
-  if (typeof value === 'string') {
-    return value.split(/\r?\n/).map((entry) => cleanText(entry, maxLength)).filter(Boolean).slice(0, maxItems)
-  }
-  return []
-}
-
-function isNotExpired(expiresAt, nowMs = Date.now()) {
-  if (!expiresAt) return true
-  const ms = Date.parse(expiresAt)
-  return Number.isFinite(ms) && ms > nowMs
-}
-
-function isSessionActive(expiresAt, nowMs = Date.now()) {
-  if (!expiresAt) return false
-  const ms = Date.parse(expiresAt)
-  return Number.isFinite(ms) && ms > nowMs
-}
-
-function parseVoteValue(value) {
-  if (typeof value === 'boolean' || value === null || value === undefined || value === '') return NaN
-  if (typeof value !== 'number' && typeof value !== 'string') return NaN
-  const numeric = Number(value)
-  return numeric === 1 || numeric === -1 ? numeric : NaN
-}
-
-function fail(status, code, message) {
-  const error = new Error(message)
-  error.status = status
-  error.code = code
-  error.expose = true
-  throw error
-}
-
-function publicUser(row) {
-  if (!row) return null
-  return {
-    id: row.id,
-    displayName: row.display_name,
-    role: row.role,
-    status: row.status,
-  }
-}
-
-function parsePayload(row) {
-  try {
-    return JSON.parse(row.payload)
-  } catch {
-    return {}
-  }
-}
-
-function reviewFromRow(row) {
-  return {
-    id: row.id,
-    shopId: row.shop_id,
-    userId: row.user_id,
-    userName: row.user_name || null,
-    content: row.content,
-    status: row.status,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-    hiddenAt: row.hidden_at || null,
-  }
-}
-
-function submissionFromRow(row) {
-  return {
-    id: row.id,
-    kind: row.kind,
-    status: row.status,
-    submitterId: row.submitter_user_id,
-    submitterName: row.submitter_name || null,
-    targetShopId: row.target_shop_id || null,
-    payload: parsePayload(row),
-    createdAt: row.created_at,
-    reviewerId: row.reviewer_user_id || null,
-    reviewerName: row.reviewer_name || null,
-    reviewedAt: row.reviewed_at || null,
-    decisionNote: row.decision_note || null,
-    result: {
-      shopId: row.result_shop_id || null,
-      recommendationId: row.result_recommendation_id || null,
-      reportId: row.result_report_id || null,
-    },
-  }
-}
-
-function normalizeRecommendationInput(input, category) {
-  const extra = cleanText(input?.extra ?? input?.item ?? input?.dishes)
-  return {
-    extra,
-    item: category === 'drink' || category === 'snack' ? extra : null,
-    dishes: category === 'food' || category === 'entertainment' ? extra : null,
-    price: cleanText(input?.price, 120),
-    notes: stringList(input?.notes),
-    goodNotes: stringList(input?.goodNotes),
-    badNotes: stringList(input?.badNotes),
-    extraNotes: stringList(input?.extraNotes),
-  }
-}
-
-function hasRecommendationContent(rec) {
-  return Boolean(
-    rec.extra
-      || rec.notes.length
-      || rec.goodNotes.length
-      || rec.badNotes.length
-      || rec.extraNotes.length,
-  )
-}
-
-function feedbackCountForRecommendation(rec) {
-  return rec.notes.length + rec.goodNotes.length + rec.badNotes.length + rec.extraNotes.length
-}
-
-function searchTextForRecommendation(rec, { recommenderName = '', category = '' } = {}) {
-  const categoryLabel = category ? (CATEGORY_LABELS[category] ?? '') : ''
-  return normalizeText([
-    rec.extra,
-    rec.price,
-    recommenderName,
-    categoryLabel,
-    ...rec.notes,
-    ...rec.goodNotes,
-    ...rec.badNotes,
-    ...rec.extraNotes,
-  ].filter(Boolean).join(' | '))
-}
-
-const LIST_USERS_SQL = `
-  SELECT u.id, u.display_name, u.role, u.status, u.created_at,
-         ic.id AS invite_id, ic.label AS invite_label,
-         ic.expires_at AS invite_expires_at, ic.revoked_at AS invite_revoked_at,
-         ic.last_used_at AS invite_last_used_at, ic.created_at AS invite_created_at
-  FROM users u
-  LEFT JOIN invite_codes ic
-    ON ic.user_id = u.id AND ic.revoked_at IS NULL
-  ORDER BY u.created_at ASC, u.id ASC
-`
+const MAX_CACHED_STATEMENTS = 256
 
 /**
  * @param {string} dbPath
@@ -221,7 +73,6 @@ export function createCommunityStore(dbPath) {
   db.exec('PRAGMA foreign_keys = ON')
 
   const statementCache = new Map()
-  const MAX_CACHED_STATEMENTS = 256
   const prepare = (sql) => {
     const cached = statementCache.get(sql)
     if (cached) return cached
@@ -249,6 +100,12 @@ export function createCommunityStore(dbPath) {
     return prepare('SELECT id, display_name, role, status FROM users WHERE id = ?').get(id)
   }
 
+  function requireActiveUser(userId) {
+    const row = userRow(userId)
+    if (!row || row.status !== 'active') throwFail(401, 'unauthenticated', '登录状态已失效，请重新登录')
+    return row
+  }
+
   function loadDistrictSet() {
     return new Set(prepare('SELECT name FROM districts').all().map((row) => row.name))
   }
@@ -263,28 +120,20 @@ export function createCommunityStore(dbPath) {
     return { token, expiresAt }
   }
 
-  function wechatChannelsForUser(userId) {
-    return prepare(`
+  function sessionUser(row) {
+    const wechatChannels = prepare(`
       SELECT channel FROM auth_identities
       WHERE user_id = ? AND provider = 'wechat'
       ORDER BY channel
-    `).all(userId).map((row) => row.channel)
-  }
-
-  function hasActiveLoginCode(userId) {
+    `).all(row.id).map((entry) => entry.channel)
     const nowMs = Date.now()
-    const rows = prepare(`
-      SELECT expires_at FROM invite_codes
-      WHERE user_id = ? AND revoked_at IS NULL
-    `).all(userId)
-    return rows.some((row) => isNotExpired(row.expires_at, nowMs))
-  }
-
-  function sessionUser(row) {
+    const hasLoginCode = prepare(
+      'SELECT expires_at FROM invite_codes WHERE user_id = ? AND revoked_at IS NULL',
+    ).all(row.id).some((entry) => isNotExpired(entry.expires_at, nowMs))
     return {
       ...publicUser(row),
-      wechatChannels: wechatChannelsForUser(row.id),
-      hasLoginCode: hasActiveLoginCode(row.id),
+      wechatChannels,
+      hasLoginCode,
     }
   }
 
@@ -320,15 +169,6 @@ export function createCommunityStore(dbPath) {
     return row
   }
 
-  function validateExpiryInput(expiresAt, label = '邀请码') {
-    if (expiresAt === undefined || expiresAt === null || expiresAt === '') return null
-    if (typeof expiresAt !== 'string') fail(400, 'invalid_expiry', `${label}过期时间格式无效`)
-    const parsed = Date.parse(expiresAt)
-    if (!Number.isFinite(parsed)) fail(400, 'invalid_expiry', `${label}过期时间格式无效`)
-    if (parsed <= Date.now()) fail(400, 'invalid_expiry', `${label}过期时间必须晚于现在`)
-    return new Date(parsed).toISOString()
-  }
-
   function createUserWithCode({
     displayName,
     role = 'member',
@@ -336,33 +176,34 @@ export function createCommunityStore(dbPath) {
     expiresAt = null,
     createdByUserId = null,
   }) {
-    const name = requiredText(displayName, '请填写显示名称', 120)
-    if (!ROLES.has(role)) fail(400, 'invalid_role', '角色只能是 member、reviewer 或 admin')
-    const expiry = validateExpiryInput(expiresAt, '邀请码')
+    const { name, role: validRole, labelText, expiry } = validateUserCreateInput({
+      displayName,
+      role,
+      label,
+      expiresAt,
+    })
 
     const userId = newId('user')
-    const userIdForLog = createdByUserId
     const inviteId = newId('invite')
     const code = newCode()
     const codeHash = hashSecret(code)
     const createdAt = nowIso()
-    const labelText = cleanText(label, 200) || ''
 
     transaction(() => {
       prepare(`
         INSERT INTO users(id, display_name, role, status, created_at, updated_at)
         VALUES (?, ?, ?, 'active', ?, ?)
-      `).run(userId, name, role, createdAt, createdAt)
+      `).run(userId, name, validRole, createdAt, createdAt)
       prepare(`
         INSERT INTO invite_codes(
           id, user_id, code_hash, label, expires_at, created_by_user_id, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?)
-      `).run(inviteId, userId, codeHash, labelText, expiry, userIdForLog, createdAt)
-      if (userIdForLog) {
+      `).run(inviteId, userId, codeHash, labelText, expiry, createdByUserId, createdAt)
+      if (createdByUserId) {
         prepare(`
           INSERT INTO moderation_log(actor_user_id, action, target_type, target_id, detail)
           VALUES (?, 'create_user', 'user', ?, ?)
-        `).run(userIdForLog, userId, JSON.stringify({ role, label: labelText }))
+        `).run(createdByUserId, userId, JSON.stringify({ role: validRole, label: labelText }))
       }
     })
 
@@ -416,70 +257,7 @@ export function createCommunityStore(dbPath) {
 
   function listUsers() {
     const nowMs = Date.now()
-    return prepare(LIST_USERS_SQL).all().map((row) => ({
-      ...publicUser(row),
-      createdAt: row.created_at,
-      invite: row.invite_id
-        ? {
-            id: row.invite_id,
-            label: row.invite_label ?? '',
-            expiresAt: row.invite_expires_at || null,
-            lastUsedAt: row.invite_last_used_at || null,
-            createdAt: row.invite_created_at,
-            active: !row.invite_revoked_at && isNotExpired(row.invite_expires_at, nowMs),
-          }
-        : null,
-    }))
-  }
-
-  function requireActiveUser(userId) {
-    const row = userRow(userId)
-    if (!row || row.status !== 'active') fail(401, 'unauthenticated', '登录状态已失效，请重新登录')
-    return row
-  }
-
-  function validateRecommendationPayload(payload, category) {
-    const rec = normalizeRecommendationInput(payload, category)
-    if (!hasRecommendationContent(rec)) {
-      fail(400, 'invalid_payload', '推荐内容至少要填写推荐菜/品名或一条备注')
-    }
-    return rec
-  }
-
-  function validateNewShopPayload(payload, validDistricts = null) {
-    const shopInput = payload?.shop
-    if (!shopInput || typeof shopInput !== 'object' || Array.isArray(shopInput)) {
-      fail(400, 'invalid_payload', '缺少店铺信息')
-    }
-    const name = requiredText(shopInput.name, '请填写店铺名称', 120)
-    const category = shopInput.category
-    if (!CATEGORIES.has(category)) fail(400, 'invalid_payload', '请选择有效的分类')
-    const rawScope = shopInput.scope
-    let scope = 'branch'
-    if (rawScope !== undefined && rawScope !== null && rawScope !== '') {
-      if (rawScope !== 'branch' && rawScope !== 'brand') {
-        fail(400, 'invalid_payload', '店铺范围只能是 branch 或 brand')
-      }
-      scope = rawScope
-    }
-    if (scope === 'brand' && category !== 'drink' && category !== 'snack') {
-      fail(400, 'invalid_payload', '品牌级店铺只适用于饮品或零食')
-    }
-    const address = scope === 'brand' ? null : cleanText(shopInput.address, 300)
-    const district = scope === 'brand' ? null : cleanText(shopInput.district, 80)
-    if (district && validDistricts && validDistricts.size > 0 && !validDistricts.has(district)) {
-      fail(400, 'invalid_district', '请选择有效的区域')
-    }
-    const rec = validateRecommendationPayload(payload.recommendation, category)
-    const shop = {
-      name,
-      category,
-      district,
-      address,
-      scope,
-      brand: scope === 'brand' ? name : cleanText(shopInput.brand, 120),
-    }
-    return { shop, recommendation: rec }
+    return prepare(LIST_USERS_SQL).all().map((row) => userWithInviteFromJoinedRow(row, nowMs))
   }
 
   function validateRecommendationSubmission(payload) {
@@ -491,18 +269,12 @@ export function createCommunityStore(dbPath) {
       FROM shops s
       WHERE s.id = ? AND s.status = 'active'
     `).get(shopId)
-    if (!shop) fail(404, 'shop_not_found', '找不到这家店铺')
+    if (!shop) throwFail(404, 'shop_not_found', '找不到这家店铺')
     if (shop.recommendation_count <= 0) {
-      fail(400, 'invalid_target', '黑榜-only 店铺不能在普通推荐里补充，请从黑榜处理')
+      throwFail(400, 'invalid_target', '黑榜-only 店铺不能在普通推荐里补充，请从黑榜处理')
     }
     const rec = validateRecommendationPayload(payload, shop.category)
     return { shopId: shop.id, shopName: shop.name, ...rec }
-  }
-
-  function validateReportTargetKind(raw) {
-    if (raw === undefined || raw === null || raw === '') return 'shop'
-    if (REPORT_TARGETS.has(raw)) return raw
-    fail(400, 'invalid_payload', '避雷类型只能是 shop、brand 或 area')
   }
 
   function validateReportPayload(payload) {
@@ -512,16 +284,15 @@ export function createCommunityStore(dbPath) {
     const extra = cleanText(payload?.extra, 2000)
     const image = cleanText(payload?.image, 800)
     if (!avoidDishes && !feedback && !extra) {
-      fail(400, 'invalid_payload', '避雷内容至少要填写避雷菜或一条反馈')
+      throwFail(400, 'invalid_payload', '避雷内容至少要填写避雷菜或一条反馈')
     }
-
     if (targetKind === 'shop') {
       const shopId = requiredText(payload?.shopId, '请选择被避雷的店铺', 120)
       const shop = prepare(`
         SELECT id, name, normalized_name, address FROM shops
         WHERE id = ? AND status = 'active'
       `).get(shopId)
-      if (!shop) fail(404, 'shop_not_found', '找不到这家店铺')
+      if (!shop) throwFail(404, 'shop_not_found', '找不到这家店铺')
       return {
         targetKind,
         shopId: shop.id,
@@ -533,7 +304,6 @@ export function createCommunityStore(dbPath) {
         image,
       }
     }
-
     const targetLabel = requiredText(payload?.targetLabel, '请填写品牌或范围名称', 200)
     return {
       targetKind,
@@ -547,12 +317,21 @@ export function createCommunityStore(dbPath) {
     }
   }
 
+  function getSubmissionForUser(id, viewerId) {
+    const viewer = requireActiveUser(viewerId)
+    const row = prepare(submissionQuery('WHERE s.id = ?')).get(id)
+    if (!row) throwFail(404, 'submission_not_found', '找不到这条投稿')
+    if (viewer.role === 'member' && row.submitter_user_id !== viewer.id) {
+      throwFail(403, 'forbidden', '没有权限查看这条投稿')
+    }
+    return submissionFromRow(row)
+  }
+
   function createSubmission({ submitterUserId, kind, payload }) {
     requireActiveUser(submitterUserId)
     if (!['new_shop', 'recommendation', 'report'].includes(kind)) {
-      fail(400, 'invalid_kind', '未知的投稿类型')
+      throwFail(400, 'invalid_kind', '未知的投稿类型')
     }
-
     let normalized
     let targetShopId = null
     if (kind === 'new_shop') {
@@ -564,41 +343,19 @@ export function createCommunityStore(dbPath) {
       normalized = validateReportPayload(payload)
       targetShopId = normalized.shopId || null
     }
-
     const id = newId('submission')
     prepare(`
       INSERT INTO submissions(
         id, kind, submitter_user_id, target_shop_id, payload, status, created_at
       ) VALUES (?, ?, ?, ?, ?, 'pending', ?)
     `).run(id, kind, submitterUserId, targetShopId, JSON.stringify(normalized), nowIso())
-
     return getSubmissionForUser(id, submitterUserId)
-  }
-
-  function submissionQuery(where = '') {
-    return `
-      SELECT s.*, su.display_name AS submitter_name, ru.display_name AS reviewer_name
-      FROM submissions s
-      JOIN users su ON su.id = s.submitter_user_id
-      LEFT JOIN users ru ON ru.id = s.reviewer_user_id
-      ${where}
-    `
-  }
-
-  function getSubmissionForUser(id, viewerId) {
-    const viewer = requireActiveUser(viewerId)
-    const row = prepare(submissionQuery('WHERE s.id = ?')).get(id)
-    if (!row) fail(404, 'submission_not_found', '找不到这条投稿')
-    if (viewer.role === 'member' && row.submitter_user_id !== viewer.id) {
-      fail(403, 'forbidden', '没有权限查看这条投稿')
-    }
-    return submissionFromRow(row)
   }
 
   function listSubmissions({ viewerId, status }) {
     const viewer = requireActiveUser(viewerId)
     if (viewer.role !== 'member' && viewer.role !== 'reviewer' && viewer.role !== 'admin') {
-      fail(403, 'forbidden', '没有权限')
+      throwFail(403, 'forbidden', '没有权限')
     }
     const conditions = []
     const values = []
@@ -608,18 +365,17 @@ export function createCommunityStore(dbPath) {
     }
     if (status) {
       if (!['pending', 'approved', 'rejected', 'withdrawn'].includes(status)) {
-        fail(400, 'invalid_status', '状态参数无效')
+        throwFail(400, 'invalid_status', '状态参数无效')
       }
       conditions.push('s.status = ?')
       values.push(status)
     }
     const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
-    const rows = prepare(`
+    return prepare(`
       ${submissionQuery(where)}
       ORDER BY CASE s.status WHEN 'pending' THEN 0 ELSE 1 END, s.created_at DESC, s.id DESC
       LIMIT 200
-    `).all(...values)
-    return rows.map(submissionFromRow)
+    `).all(...values).map(submissionFromRow)
   }
 
   function insertRecommendation({ shop, rec, submitter, sortOrder }) {
@@ -652,7 +408,7 @@ export function createCommunityStore(dbPath) {
 
   function applyApprovedSubmission(row, payload, reviewerId) {
     const submitter = userRow(row.submitter_user_id)
-    if (!submitter) fail(409, 'submitter_missing', '投稿人已不存在')
+    if (!submitter) throwFail(409, 'submitter_missing', '投稿人已不存在')
     const now = nowIso()
     const result = { shopId: null, recommendationId: null, reportId: null }
 
@@ -666,17 +422,10 @@ export function createCommunityStore(dbPath) {
         LIMIT 1
       `).get(normName, shop.category, shop.district || '', shop.address || '')
       if (duplicate) {
-        fail(409, 'duplicate_shop', '已有同名同地址的店铺，请改为补充推荐')
+        throwFail(409, 'duplicate_shop', '已有同名同地址的店铺，请改为补充推荐')
       }
       const shopId = newId('shop')
-      const baseSearch = normalizeText([
-        shop.name, shop.district, shop.address, CATEGORY_LABELS[shop.category] ?? '',
-      ].filter(Boolean).join(' | '))
-      const extraSearch = searchTextForRecommendation(rec, {
-        recommenderName: submitter.display_name,
-        category: shop.category,
-      })
-      const searchText = [baseSearch, extraSearch].filter(Boolean).join(' | ')
+      const searchText = searchTextForNewShop(shop, rec, { recommenderName: submitter.display_name })
       prepare(`
         INSERT INTO shops(
           id, name, normalized_name, district, address, category, scope, brand,
@@ -704,12 +453,12 @@ export function createCommunityStore(dbPath) {
         FROM shops s
         WHERE s.id = ? AND s.status = 'active'
       `).get(payload.shopId)
-      if (!shop) fail(404, 'shop_not_found', '找不到这家店铺')
+      if (!shop) throwFail(404, 'shop_not_found', '找不到这家店铺')
       if (shop.recommendation_count <= 0) {
-        fail(400, 'invalid_target', '黑榜-only 店铺不能在普通推荐里补充')
+        throwFail(400, 'invalid_target', '黑榜-only 店铺不能在普通推荐里补充')
       }
       const rec = normalizeRecommendationInput(payload, shop.category)
-      if (!hasRecommendationContent(rec)) fail(400, 'invalid_payload', '推荐内容为空')
+      if (!hasRecommendationContent(rec)) throwFail(400, 'invalid_payload', '推荐内容为空')
       result.recommendationId = insertRecommendation({
         shop,
         rec,
@@ -740,7 +489,7 @@ export function createCommunityStore(dbPath) {
               SELECT id, name, normalized_name, address FROM shops
               WHERE id = ? AND status = 'active'
             `).get(payload.shopId)
-            if (!shop) fail(404, 'shop_not_found', '找不到这家店铺')
+            if (!shop) throwFail(404, 'shop_not_found', '找不到这家店铺')
             return {
               id: shop.id,
               name: shop.name,
@@ -776,7 +525,7 @@ export function createCommunityStore(dbPath) {
       )
       result.reportId = reportId
     } else {
-      fail(400, 'invalid_kind', '未知的投稿类型')
+      throwFail(400, 'invalid_kind', '未知的投稿类型')
     }
 
     prepare(`
@@ -804,16 +553,16 @@ export function createCommunityStore(dbPath) {
   function reviewSubmission({ submissionId, reviewerUserId, decision, note = '' }) {
     const reviewer = requireActiveUser(reviewerUserId)
     if (reviewer.role !== 'reviewer' && reviewer.role !== 'admin') {
-      fail(403, 'forbidden', '只有审核员或管理员可以审核')
+      throwFail(403, 'forbidden', '只有审核员或管理员可以审核')
     }
     if (!['approve', 'reject'].includes(decision)) {
-      fail(400, 'invalid_decision', '审核结论只能是 approve 或 reject')
+      throwFail(400, 'invalid_decision', '审核结论只能是 approve 或 reject')
     }
 
     return transaction(() => {
       const row = prepare('SELECT * FROM submissions WHERE id = ?').get(submissionId)
-      if (!row) fail(404, 'submission_not_found', '找不到这条投稿')
-      if (row.status !== 'pending') fail(409, 'already_reviewed', '这条投稿已经审核过')
+      if (!row) throwFail(404, 'submission_not_found', '找不到这条投稿')
+      if (row.status !== 'pending') throwFail(409, 'already_reviewed', '这条投稿已经审核过')
       const noteText = cleanText(note, 1000)
       let result = { shopId: null, recommendationId: null, reportId: null }
 
@@ -839,16 +588,6 @@ export function createCommunityStore(dbPath) {
     })
   }
 
-  function validateReviewContent(value) {
-    if (typeof value !== 'string' && !(typeof value === 'number' && Number.isFinite(value))) {
-      fail(400, 'invalid_review', '评价内容不能为空')
-    }
-    const text = String(value).replace(/\r\n?/g, '\n').trim()
-    if (!text) fail(400, 'invalid_review', '评价内容不能为空')
-    if (text.length > 1000) fail(400, 'invalid_review', '评价最多 1000 个字符')
-    return text
-  }
-
   function findReviewWithUser(reviewId) {
     const row = prepare(`
       SELECT r.*, u.display_name AS user_name
@@ -863,8 +602,7 @@ export function createCommunityStore(dbPath) {
     requireActiveUser(userId)
     const text = validateReviewContent(content)
     const shop = prepare("SELECT id FROM shops WHERE id = ? AND status = 'active'").get(shopId)
-    if (!shop) fail(404, 'not_found', '找不到这家店铺，或这家店铺没有评价入口')
-
+    if (!shop) throwFail(404, 'not_found', '找不到这家店铺，或这家店铺没有评价入口')
     return transaction(() => {
       const existing = prepare('SELECT id FROM shop_reviews WHERE user_id = ? AND shop_id = ?').get(userId, shopId)
       const now = nowIso()
@@ -905,31 +643,28 @@ export function createCommunityStore(dbPath) {
   }
 
   function setReviewVisibility({ actorUserId, reviewId, hidden }) {
-    if (typeof hidden !== 'boolean') fail(400, 'invalid_review', 'hidden 必须是布尔值')
+    if (typeof hidden !== 'boolean') throwFail(400, 'invalid_review', 'hidden 必须是布尔值')
     const actor = requireActiveUser(actorUserId)
-    if (actor.role !== 'admin') fail(403, 'forbidden', '只有管理员可以管理评价可见性')
+    if (actor.role !== 'admin') throwFail(403, 'forbidden', '只有管理员可以管理评价可见性')
     const before = prepare('SELECT id, shop_id, status FROM shop_reviews WHERE id = ?').get(reviewId)
-    if (!before) fail(404, 'not_found', '找不到这条评价')
-
+    if (!before) throwFail(404, 'not_found', '找不到这条评价')
     const nextStatus = hidden ? 'hidden' : 'visible'
     if (before.status !== nextStatus) {
       transaction(() => {
-        const res = prepare(`
+        prepare(`
           UPDATE shop_reviews
           SET status = ?, hidden_at = ?, hidden_by_user_id = ?
-          WHERE id = ? AND status = ?
-        `).run(nextStatus, hidden ? nowIso() : null, hidden ? actorUserId : null, reviewId, before.status)
-        if (res.changes > 0) {
-          prepare(`
-            INSERT INTO moderation_log(actor_user_id, action, target_type, target_id, detail)
-            VALUES (?, ?, 'shop_review', ?, ?)
-          `).run(
-            actorUserId,
-            hidden ? 'hide_shop_review' : 'unhide_shop_review',
-            reviewId,
-            JSON.stringify({ shopId: before.shop_id, previousStatus: before.status, status: nextStatus }),
-          )
-        }
+          WHERE id = ?
+        `).run(nextStatus, hidden ? nowIso() : null, hidden ? actorUserId : null, reviewId)
+        prepare(`
+          INSERT INTO moderation_log(actor_user_id, action, target_type, target_id, detail)
+          VALUES (?, ?, 'shop_review', ?, ?)
+        `).run(
+          actorUserId,
+          hidden ? 'hide_shop_review' : 'unhide_shop_review',
+          reviewId,
+          JSON.stringify({ shopId: before.shop_id, previousStatus: before.status, status: nextStatus }),
+        )
       })
     }
     return findReviewWithUser(reviewId)
@@ -950,10 +685,10 @@ export function createCommunityStore(dbPath) {
   }
 
   function createOAuthState({ channel, mode, userId = null, inviteId = null, ttlSeconds = 600 }) {
-    if (!WECHAT_CHANNELS.has(channel)) fail(400, 'invalid_channel', '不支持的微信登录通道')
-    if (mode !== 'login' && mode !== 'bind') fail(400, 'invalid_mode', '不支持的登录模式')
-    if (mode === 'bind' && !userId) fail(400, 'invalid_user', '绑定微信需要先登录')
-    if (ttlSeconds <= 0 || ttlSeconds > 3600) fail(400, 'invalid_ttl', '登录状态有效期无效')
+    if (!WECHAT_CHANNELS.has(channel)) throwFail(400, 'invalid_channel', '不支持的微信登录通道')
+    if (mode !== 'login' && mode !== 'bind') throwFail(400, 'invalid_mode', '不支持的登录模式')
+    if (mode === 'bind' && !userId) throwFail(400, 'invalid_user', '绑定微信需要先登录')
+    if (ttlSeconds <= 0 || ttlSeconds > 3600) throwFail(400, 'invalid_ttl', '登录状态有效期无效')
     const state = newToken()
     const now = nowIso()
     const expiresAt = new Date(Date.now() + ttlSeconds * 1000).toISOString()
@@ -988,10 +723,10 @@ export function createCommunityStore(dbPath) {
   }
 
   function loginWithWechat({ channel, appId, openid, unionid, nickname, avatarUrl, inviteId = null }) {
-    if (!WECHAT_CHANNELS.has(channel)) fail(400, 'invalid_channel', '不支持的微信登录通道')
+    if (!WECHAT_CHANNELS.has(channel)) throwFail(400, 'invalid_channel', '不支持的微信登录通道')
     const cleanAppId = cleanText(appId, 120)
     const cleanOpenid = cleanText(openid, 120)
-    if (!cleanAppId || !cleanOpenid) fail(400, 'invalid_identity', '微信身份信息不完整')
+    if (!cleanAppId || !cleanOpenid) throwFail(400, 'invalid_identity', '微信身份信息不完整')
     const cleanUnionid = cleanText(unionid, 120)
     const displayNickname = cleanText(nickname, 80)
     const avatar = cleanText(avatarUrl, 500)
@@ -1008,7 +743,7 @@ export function createCommunityStore(dbPath) {
 
       let user = null
       if (exact) {
-        if (exact.status !== 'active') fail(403, 'account_inactive', '账号已停用')
+        if (exact.status !== 'active') throwFail(403, 'account_inactive', '账号已停用')
         prepare(`
           UPDATE auth_identities SET
             unionid = COALESCE(?, unionid),
@@ -1030,23 +765,23 @@ export function createCommunityStore(dbPath) {
           GROUP BY u.id
           LIMIT 2
         `).all(cleanUnionid)
-        if (matches.length > 1) fail(409, 'wechat_identity_conflict', '该微信关联了多个账号，请联系管理员')
+        if (matches.length > 1) throwFail(409, 'wechat_identity_conflict', '该微信关联了多个账号，请联系管理员')
         if (matches.length === 1) {
           user = matches[0]
-          if (user.status !== 'active') fail(403, 'account_inactive', '账号已停用')
+          if (user.status !== 'active') throwFail(403, 'account_inactive', '账号已停用')
           const sameChannel = prepare('SELECT id FROM auth_identities WHERE user_id = ? AND channel = ? LIMIT 1')
             .get(user.id, channel)
-          if (sameChannel) fail(409, 'wechat_identity_conflict', '该账号已绑定另一个微信身份')
+          if (sameChannel) throwFail(409, 'wechat_identity_conflict', '该账号已绑定另一个微信身份')
           insertWechatIdentity({ userId: user.id, channel, appId: cleanAppId, openid: cleanOpenid, unionid: cleanUnionid, nickname: displayNickname, avatarUrl: avatar, now })
         }
       }
 
       if (!user && inviteId) {
         const invite = activeInviteById(inviteId)
-        if (!invite) fail(401, 'invalid_invite', '邀请码无效或已失效')
-        if (invite.status !== 'active') fail(403, 'account_inactive', '账号已停用')
+        if (!invite) throwFail(401, 'invalid_invite', '邀请码无效或已失效')
+        if (invite.status !== 'active') throwFail(403, 'account_inactive', '账号已停用')
         const bound = prepare('SELECT id FROM auth_identities WHERE user_id = ? LIMIT 1').get(invite.user_id)
-        if (bound) fail(409, 'wechat_already_bound', '该账号已绑定微信；请先用登录码登录后再绑定')
+        if (bound) throwFail(409, 'wechat_already_bound', '该账号已绑定微信；请先用登录码登录后再绑定')
         insertWechatIdentity({ userId: invite.user_id, channel, appId: cleanAppId, openid: cleanOpenid, unionid: cleanUnionid, nickname: displayNickname, avatarUrl: avatar, now })
         prepare('UPDATE invite_codes SET last_used_at = ? WHERE id = ?').run(now, invite.invite_id)
         user = { id: invite.user_id, display_name: invite.display_name, role: invite.role, status: invite.status }
@@ -1069,10 +804,10 @@ export function createCommunityStore(dbPath) {
   }
 
   function bindWechatIdentity({ userId, channel, appId, openid, unionid, nickname, avatarUrl }) {
-    if (!WECHAT_CHANNELS.has(channel)) fail(400, 'invalid_channel', '不支持的微信登录通道')
+    if (!WECHAT_CHANNELS.has(channel)) throwFail(400, 'invalid_channel', '不支持的微信登录通道')
     const cleanAppId = cleanText(appId, 120)
     const cleanOpenid = cleanText(openid, 120)
-    if (!cleanAppId || !cleanOpenid) fail(400, 'invalid_identity', '微信身份信息不完整')
+    if (!cleanAppId || !cleanOpenid) throwFail(400, 'invalid_identity', '微信身份信息不完整')
     const cleanUnionid = cleanText(unionid, 120)
     const displayNickname = cleanText(nickname, 80)
     const avatar = cleanText(avatarUrl, 500)
@@ -1086,7 +821,7 @@ export function createCommunityStore(dbPath) {
         LIMIT 1
       `).get(cleanAppId, cleanOpenid)
       if (exact) {
-        if (exact.user_id !== userId) fail(409, 'wechat_account_in_use', '这个微信已绑定其他账号')
+        if (exact.user_id !== userId) throwFail(409, 'wechat_account_in_use', '这个微信已绑定其他账号')
         prepare(`
           UPDATE auth_identities SET
             unionid = COALESCE(?, unionid),
@@ -1104,11 +839,11 @@ export function createCommunityStore(dbPath) {
           WHERE provider = 'wechat' AND unionid = ? AND user_id <> ?
           LIMIT 1
         `).get(cleanUnionid, userId)
-        if (conflict) fail(409, 'wechat_unionid_in_use', '这个微信已关联其他账号')
+        if (conflict) throwFail(409, 'wechat_unionid_in_use', '这个微信已关联其他账号')
       }
       const sameChannel = prepare('SELECT id FROM auth_identities WHERE user_id = ? AND channel = ? LIMIT 1')
         .get(userId, channel)
-      if (sameChannel) fail(409, 'wechat_already_bound', '该账号已绑定此微信登录通道')
+      if (sameChannel) throwFail(409, 'wechat_already_bound', '该账号已绑定此微信登录通道')
       insertWechatIdentity({ userId, channel, appId: cleanAppId, openid: cleanOpenid, unionid: cleanUnionid, nickname: displayNickname, avatarUrl: avatar, now })
       return sessionUser(userRow(userId))
     })
@@ -1116,8 +851,8 @@ export function createCommunityStore(dbPath) {
 
   function rotateLoginCodeForUser({ userId, generatedByUserId = null, label = '备用登录码', expiresAt = null }) {
     const user = userRow(userId)
-    if (!user) fail(404, 'not_found', '找不到用户')
-    if (user.status !== 'active') fail(400, 'account_inactive', '账号已停用')
+    if (!user) throwFail(404, 'not_found', '找不到用户')
+    if (user.status !== 'active') throwFail(400, 'account_inactive', '账号已停用')
     const expiry = validateExpiryInput(expiresAt, '登录码')
     const code = newCode()
     const inviteId = newId('invite')
@@ -1147,16 +882,16 @@ export function createCommunityStore(dbPath) {
 
   function updateUserRole({ actorUserId, userId, role }) {
     const actor = requireActiveUser(actorUserId)
-    if (actor.role !== 'admin') fail(403, 'forbidden', '只有管理员可以修改角色')
-    if (!ROLES.has(role)) fail(400, 'invalid_role', '角色只能是 member、reviewer 或 admin')
+    if (actor.role !== 'admin') throwFail(403, 'forbidden', '只有管理员可以修改角色')
+    if (!ROLES.has(role)) throwFail(400, 'invalid_role', '角色只能是 member、reviewer 或 admin')
     const target = userRow(userId)
-    if (!target) fail(404, 'not_found', '找不到用户')
+    if (!target) throwFail(404, 'not_found', '找不到用户')
     if (target.role === role) return publicUser(target)
 
     return transaction(() => {
       if (target.role === 'admin' && role !== 'admin') {
         const admins = prepare("SELECT COUNT(*) AS count FROM users WHERE role = 'admin' AND status = 'active'").get().count
-        if (admins <= 1) fail(409, 'last_admin', '至少保留一名管理员')
+        if (admins <= 1) throwFail(409, 'last_admin', '至少保留一名管理员')
       }
       prepare('UPDATE users SET role = ?, updated_at = ? WHERE id = ?').run(role, nowIso(), userId)
       prepare(`
@@ -1167,73 +902,139 @@ export function createCommunityStore(dbPath) {
     })
   }
 
-  function toggleRecommendationVote({ userId, recommendationId, value }) {
-    requireActiveUser(userId)
-    const vote = parseVoteValue(value)
-    if (!Number.isFinite(vote)) fail(400, 'bad_request', '评价只能是夯或拉')
+  function resolveInteractionActor({ userId = null, guestHash = null }) {
+    if (userId) {
+      requireActiveUser(userId)
+      return { kind: 'user', userId, guestHash: null, actorKey: `user:${userId}` }
+    }
+    if (typeof guestHash === 'string' && guestHash.trim()) {
+      const normalized = guestHash.trim()
+      return { kind: 'guest', userId: null, guestHash: normalized, actorKey: `guest:${normalized}` }
+    }
+    throwFail(401, 'unauthenticated', '请先登录')
+  }
 
-    const target = prepare(`
-      SELECT r.id, r.shop_id
-      FROM recommendations r
-      JOIN shops s ON s.id = r.shop_id
-      WHERE r.id = ? AND r.status = 'published' AND s.status = 'active'
-    `).get(String(recommendationId ?? ''))
-    if (!target) fail(404, 'not_found', '找不到这条推荐，或它已下架')
+  function toggleRecommendationVote({ userId = null, guestHash = null, recommendationId, value }) {
+    const vote = parseVoteValue(value)
+    if (!Number.isFinite(vote)) throwFail(400, 'bad_request', '评价只能是夯或拉')
 
     return transaction(() => {
-      const existing = prepare(`
-        SELECT value FROM recommendation_votes WHERE user_id = ? AND recommendation_id = ?
-      `).get(userId, target.id)
+      const actor = resolveInteractionActor({ userId, guestHash })
+      const target = prepare(`
+        SELECT r.id, r.shop_id
+        FROM recommendations r
+        JOIN shops s ON s.id = r.shop_id
+        WHERE r.id = ? AND r.status = 'published' AND s.status = 'active'
+      `).get(String(recommendationId ?? '').trim())
+      if (!target) throwFail(404, 'not_found', '找不到这条推荐，或它已下架')
+
+      const existing = actor.kind === 'user'
+        ? prepare('SELECT value FROM recommendation_votes WHERE user_id = ? AND recommendation_id = ?')
+            .get(actor.userId, target.id)
+        : prepare('SELECT value FROM guest_recommendation_votes WHERE guest_hash = ? AND recommendation_id = ?')
+            .get(actor.guestHash, target.id)
+
       let nextValue = vote
+      const now = nowIso()
       if (existing?.value === vote) {
-        prepare('DELETE FROM recommendation_votes WHERE user_id = ? AND recommendation_id = ?')
-          .run(userId, target.id)
+        if (actor.kind === 'user') {
+          prepare('DELETE FROM recommendation_votes WHERE user_id = ? AND recommendation_id = ?').run(actor.userId, target.id)
+        } else {
+          prepare('DELETE FROM guest_recommendation_votes WHERE guest_hash = ? AND recommendation_id = ?').run(actor.guestHash, target.id)
+        }
         nextValue = 0
-      } else if (existing) {
-        prepare(`
-          UPDATE recommendation_votes SET value = ?, created_at = ?
-          WHERE user_id = ? AND recommendation_id = ?
-        `).run(vote, nowIso(), userId, target.id)
-      } else {
+      } else if (actor.kind === 'user') {
         prepare(`
           INSERT INTO recommendation_votes(user_id, recommendation_id, value, created_at)
           VALUES (?, ?, ?, ?)
-        `).run(userId, target.id, vote, nowIso())
+          ON CONFLICT(user_id, recommendation_id) DO UPDATE SET value = excluded.value, created_at = excluded.created_at
+        `).run(actor.userId, target.id, vote, now)
+      } else {
+        prepare(`
+          INSERT INTO guest_recommendation_votes(guest_hash, recommendation_id, value, created_at)
+          VALUES (?, ?, ?, ?)
+          ON CONFLICT(guest_hash, recommendation_id) DO UPDATE SET value = excluded.value, created_at = excluded.created_at
+        `).run(actor.guestHash, target.id, vote, now)
       }
-      const recCounts = prepare(`
+
+      const userCounts = prepare(`
         SELECT
           COALESCE(SUM(CASE WHEN value = 1 THEN 1 ELSE 0 END), 0) AS likes,
           COALESCE(SUM(CASE WHEN value = -1 THEN 1 ELSE 0 END), 0) AS dislikes
-        FROM recommendation_votes
-        WHERE recommendation_id = ?
+        FROM recommendation_votes WHERE recommendation_id = ?
       `).get(target.id)
+      const guestCounts = prepare(`
+        SELECT
+          COALESCE(SUM(CASE WHEN value = 1 THEN 1 ELSE 0 END), 0) AS likes,
+          COALESCE(SUM(CASE WHEN value = -1 THEN 1 ELSE 0 END), 0) AS dislikes
+        FROM guest_recommendation_votes WHERE recommendation_id = ?
+      `).get(target.id)
+      const checkedRow = prepare('SELECT 1 AS checked FROM shop_checkins WHERE actor_key = ? AND shop_id = ?')
+        .get(actor.actorKey, target.shop_id)
       const shopCounts = prepare(`
-        SELECT st.site_like_count, st.site_dislike_count
-        FROM shops s
-        JOIN shop_stats st ON st.shop_id = s.id
-        WHERE s.id = ?
+        SELECT st.site_like_count, st.site_dislike_count, st.site_checkin_count
+        FROM shops s JOIN shop_stats st ON st.shop_id = s.id WHERE s.id = ?
       `).get(target.shop_id)
+
       return {
         recommendationId: target.id,
         shopId: target.shop_id,
         value: nextValue,
         liked: nextValue === 1,
         disliked: nextValue === -1,
-        siteLikes: recCounts.likes,
-        siteDislikes: recCounts.dislikes,
-        shopSiteLikes: shopCounts.site_like_count,
-        shopSiteDislikes: shopCounts.site_dislike_count,
+        siteLikes: Number(userCounts.likes ?? 0) + Number(guestCounts.likes ?? 0),
+        siteDislikes: Number(userCounts.dislikes ?? 0) + Number(guestCounts.dislikes ?? 0),
+        shopSiteLikes: shopCounts.site_like_count ?? 0,
+        shopSiteDislikes: shopCounts.site_dislike_count ?? 0,
+        shopSiteCheckins: shopCounts.site_checkin_count ?? 0,
+        checkedIn: Boolean(checkedRow),
       }
     })
   }
 
-  function close() {
-    statementCache.clear()
-    db.close()
+  function toggleShopCheckin({ userId = null, guestHash = null, shopId }) {
+    return transaction(() => {
+      const actor = resolveInteractionActor({ userId, guestHash })
+      const before = prepare(`
+        SELECT s.id FROM shops s JOIN shop_stats st ON st.shop_id = s.id
+        WHERE s.id = ? AND s.status = 'active' AND st.recommendation_count > 0
+      `).get(shopId)
+      if (!before) throwFail(404, 'not_found', '找不到这家店铺，或这家店铺没有打卡入口')
+
+      const existing = prepare('SELECT 1 AS checked FROM shop_checkins WHERE actor_key = ? AND shop_id = ?')
+        .get(actor.actorKey, shopId)
+      let checkedIn
+      if (existing) {
+        prepare('DELETE FROM shop_checkins WHERE actor_key = ? AND shop_id = ?').run(actor.actorKey, shopId)
+        checkedIn = false
+      } else {
+        prepare(`
+          INSERT INTO shop_checkins(actor_key, shop_id, user_id, created_at)
+          VALUES (?, ?, ?, ?)
+          ON CONFLICT(actor_key, shop_id) DO NOTHING
+        `).run(actor.actorKey, shopId, actor.userId, nowIso())
+        checkedIn = true
+      }
+
+      const after = prepare(SHOP_STATS_FOR_FEEDBACK_SQL).get(shopId)
+      return {
+        shopId: after.id,
+        checkedIn,
+        siteCheckins: after.site_checkin_count ?? 0,
+        siteLikes: after.site_like_count ?? 0,
+        siteDislikes: after.site_dislike_count ?? 0,
+        sourceLikes: after.source_like_count ?? 0,
+        praise: after.praise_count ?? 0,
+        criticism: after.criticism_count ?? 0,
+      }
+    })
   }
 
   return {
-    close,
+    close() {
+      statementCache.clear()
+      db.close()
+    },
     createUserWithCode,
     loginWithCode,
     getSessionUser,
@@ -1244,6 +1045,7 @@ export function createCommunityStore(dbPath) {
     listSubmissions,
     reviewSubmission,
     toggleRecommendationVote,
+    toggleShopCheckin,
     saveShopReview,
     withdrawShopReview,
     listAdminReviews,

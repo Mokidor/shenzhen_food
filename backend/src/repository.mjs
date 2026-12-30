@@ -1,9 +1,11 @@
 /**
- * Read-only data access for the 23-table v2 schema.
+ * Read-only data access for the v2 schema (upstream d038e1e+ with guest votes & check-ins).
  *
  * Exports:
- * - `createRepository(dbPath)`: synchronous Node SQLite repository (sharing `repository-sql.mjs`).
- * - `createAsyncRepository(adapter)`: re-exported from `./repository-core.mjs` for Cloudflare D1 and async Node SQLite.
+ * - `createRepository(dbPath)`: synchronous Node SQLite repository (kept for full
+ *   compatibility with existing scripts/tests, sharing `repository-sql.mjs`).
+ * - `createAsyncRepository(adapter)`: re-exported from `./repository-core.mjs`
+ *   for Cloudflare D1 and async Node SQLite usage.
  */
 import { DatabaseSync } from 'node:sqlite'
 
@@ -35,6 +37,7 @@ import {
   groupWarnings,
   matchRecommendations,
   normalizeQuery,
+  normalizeViewer,
   toRecommendation,
   toRecommendationBrief,
   toSummary,
@@ -115,40 +118,65 @@ export function createRepository(dbPath) {
     const uniqueIds = [...new Set(shopIds.filter(Boolean))]
     if (uniqueIds.length === 0) return result
     for (const chunk of chunkArray(uniqueIds, QUERY_CHUNK_SIZE)) {
-      const rows = prepare(`
-        SELECT rv.recommendation_id,
-               SUM(CASE WHEN rv.value = 1 THEN 1 ELSE 0 END) AS likes,
-               SUM(CASE WHEN rv.value = -1 THEN 1 ELSE 0 END) AS dislikes
-        FROM recommendation_votes rv
-        JOIN recommendations r ON r.id = rv.recommendation_id
-        WHERE r.status = 'published' AND r.shop_id IN (${chunk.map(() => '?').join(',')})
-        GROUP BY rv.recommendation_id
-      `).all(...chunk)
-      for (const row of rows) {
-        result.set(row.recommendation_id, {
-          likes: Number(row.likes ?? 0),
-          dislikes: Number(row.dislikes ?? 0),
-        })
+      const placeholders = chunk.map(() => '?').join(',')
+      for (const table of ['recommendation_votes', 'guest_recommendation_votes']) {
+        const rows = prepare(`
+          SELECT v.recommendation_id,
+                 SUM(CASE WHEN v.value = 1 THEN 1 ELSE 0 END) AS likes,
+                 SUM(CASE WHEN v.value = -1 THEN 1 ELSE 0 END) AS dislikes
+          FROM ${table} v
+          JOIN recommendations r ON r.id = v.recommendation_id
+          WHERE r.status = 'published' AND r.shop_id IN (${placeholders})
+          GROUP BY v.recommendation_id
+        `).all(...chunk)
+        for (const row of rows) {
+          const entry = result.get(row.recommendation_id) ?? { likes: 0, dislikes: 0 }
+          entry.likes += Number(row.likes ?? 0)
+          entry.dislikes += Number(row.dislikes ?? 0)
+          result.set(row.recommendation_id, entry)
+        }
       }
     }
     return result
   }
 
-  function viewerRecommendationVotes(viewerId, shopId) {
+  function viewerCheckinSet(viewer, shopIds) {
+    const checked = new Set()
+    const uniqueIds = [...new Set(shopIds.filter(Boolean))]
+    if (!viewer.actorKey || uniqueIds.length === 0) return checked
+    for (const chunk of chunkArray(uniqueIds, QUERY_CHUNK_SIZE)) {
+      const rows = prepare(`
+        SELECT shop_id FROM shop_checkins
+        WHERE actor_key = ? AND shop_id IN (${chunk.map(() => '?').join(',')})
+      `).all(viewer.actorKey, ...chunk)
+      for (const row of rows) checked.add(row.shop_id)
+    }
+    return checked
+  }
+
+  function viewerRecommendationVotes(viewer, shopId) {
     const votes = new Map()
-    if (!viewerId) return votes
-    const rows = prepare(`
-      SELECT rv.recommendation_id, rv.value
-      FROM recommendation_votes rv
-      JOIN recommendations r ON r.id = rv.recommendation_id
-      WHERE rv.user_id = ? AND r.shop_id = ? AND r.status = 'published'
-    `).all(viewerId, shopId)
+    if (!viewer.actorKey) return votes
+    const rows = viewer.userId
+      ? prepare(`
+          SELECT rv.recommendation_id, rv.value
+          FROM recommendation_votes rv
+          JOIN recommendations r ON r.id = rv.recommendation_id
+          WHERE rv.user_id = ? AND r.shop_id = ? AND r.status = 'published'
+        `).all(viewer.userId, shopId)
+      : prepare(`
+          SELECT gv.recommendation_id, gv.value
+          FROM guest_recommendation_votes gv
+          JOIN recommendations r ON r.id = gv.recommendation_id
+          WHERE gv.guest_hash = ? AND r.shop_id = ? AND r.status = 'published'
+        `).all(viewer.guestHash, shopId)
     for (const row of rows) votes.set(row.recommendation_id, row.value)
     return votes
   }
 
-  function listItems(params = {}, viewerId = null) {
-    const cacheKey = `items:${viewerId ?? ''}:${JSON.stringify(params ?? {})}`
+  function listItems(params = {}, viewerInput = null) {
+    const viewer = normalizeViewer(viewerInput)
+    const cacheKey = `items:${viewer.actorKey ?? ''}:${JSON.stringify(params ?? {})}`
     return cachedRead(cacheKey, () => {
       const { q, where, values, sort, pageSize, requestedPage } = buildListItemsQuery(params)
       const total = Number(prepare(`${COUNT_BASE_CTE} SELECT COUNT(*) AS n FROM base ${where}`).get(...values)?.n ?? 0)
@@ -167,12 +195,14 @@ export function createRepository(dbPath) {
       const shopIds = rows.map((row) => row.shop_id)
       const recsByShop = recommendationsByShop(shopIds)
       const recVotes = recommendationVoteCountMap(shopIds)
+      const checkedShops = viewerCheckinSet(viewer, shopIds)
 
       return {
         items: rows.map((row) => {
           const recs = recsByShop.get(row.shop_id) ?? []
           const matches = q ? matchRecommendations(recs, q, row) : []
           return toSummary(row, {
+            checkedIn: checkedShops.has(row.shop_id),
             recommendations: recs.map((rec) => toRecommendationBrief(rec, {
               siteLikes: recVotes.get(rec.id)?.likes ?? 0,
               siteDislikes: recVotes.get(rec.id)?.dislikes ?? 0,
@@ -221,8 +251,9 @@ export function createRepository(dbPath) {
     return cachedRead('shop-options', () => prepare(SHOP_OPTIONS_SQL).all().map((row) => ({ ...row })))
   }
 
-  function getItem(id, viewerId = null) {
-    const cacheKey = `item:${id}:${viewerId ?? ''}`
+  function getItem(id, viewerInput = null) {
+    const viewer = normalizeViewer(viewerInput)
+    const cacheKey = `item:${id}:${viewer.actorKey ?? ''}`
     return cachedRead(cacheKey, () => {
       const byRecommendation = prepare(
         "SELECT shop_id FROM recommendations WHERE id = ? AND status = 'published'",
@@ -240,7 +271,7 @@ export function createRepository(dbPath) {
       if (!row) return null
 
       const recVotes = recommendationVoteCountMap([shopId])
-      const viewerVotes = viewerRecommendationVotes(viewerId, shopId)
+      const viewerVotes = viewerRecommendationVotes(viewer, shopId)
       const recommendations = prepare(`
         SELECT ${RECOMMENDATION_SELECT}
         FROM recommendations
@@ -275,7 +306,8 @@ export function createRepository(dbPath) {
         LIMIT 4
       `).all(...relatedValues)
 
-      const summary = toSummary(row)
+      const checkedShops = viewerCheckinSet(viewer, [shopId, ...relatedRows.map((r) => r.shop_id)])
+      const summary = toSummary(row, { checkedIn: checkedShops.has(shopId) })
       const primary = recommendations[0] ?? null
       const item = {
         ...summary,
@@ -305,12 +337,12 @@ export function createRepository(dbPath) {
         updatedAt: review.updated_at,
       }))
 
-      const myReviewRow = viewerId
+      const myReviewRow = viewer.userId
         ? prepare(`
             SELECT id, content, status, created_at, updated_at
             FROM shop_reviews
             WHERE shop_id = ? AND user_id = ?
-          `).get(shopId, viewerId)
+          `).get(shopId, viewer.userId)
         : null
       const myReview = myReviewRow
         ? {
@@ -343,7 +375,9 @@ export function createRepository(dbPath) {
         item,
         warnings: reportRows.map(toWarningReport),
         recommendations,
-        related: relatedRows.map((relatedRow) => toSummary(relatedRow)),
+        related: relatedRows.map((relatedRow) => toSummary(relatedRow, {
+          checkedIn: checkedShops.has(relatedRow.shop_id),
+        })),
         reviews,
         myReview,
         sourceReviews,

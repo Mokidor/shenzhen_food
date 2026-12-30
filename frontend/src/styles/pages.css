@@ -815,10 +815,33 @@
   line-height: 1.7;
 }
 
+.vote-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 12px;
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px dashed var(--ui-line);
+}
+
+.vote-note {
+  color: var(--ui-text-faint);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
 .vote-button {
   min-height: 36px;
   padding: 0 14px;
   font-size: 13px;
+}
+
+.vote-button--checkin.is-active {
+  background: var(--ui-accent);
+  border-color: transparent;
+  color: var(--ui-brand-contrast);
+  box-shadow: 0 8px 18px color-mix(in srgb, var(--ui-accent) 22%, transparent);
 }
 
 .vote-button--good.is-active {

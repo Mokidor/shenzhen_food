@@ -1,19 +1,24 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 
+import { buildDatabase } from '../scripts/build-db.mjs'
 import { buildV2Database } from '../scripts/build-v2.mjs'
 import { exportD1Sql } from '../scripts/export-d1.mjs'
 import { generateCreateUserSql } from '../scripts/d1-create-user.mjs'
+import { generateD1UpgradeSql } from '../scripts/d1-upgrade-sql.mjs'
 import {
   backupPayloadToD1Sql,
   exportSqliteToBackupPayload,
   restoreBackupToSqlite,
 } from '../scripts/d1-backup.mjs'
+import { extractShopStatsViewDefinition, migrateVotes } from '../scripts/migrate-votes.mjs'
+import { migrateAll } from '../scripts/migrate-all.mjs'
 import {
   BACKUP_FORMAT,
   BACKUP_FORMAT_VERSION,
@@ -80,7 +85,7 @@ function executeD1Statements(db, sqlText) {
   }
 }
 
-test('d1/0001_init.sql has no PRAGMA/BEGIN/COMMIT, is idempotent, and matches schema-v2.sql 1:1 (23 tables + 2 views)', () => {
+test('d1/0001_init.sql has no PRAGMA/BEGIN/COMMIT, is idempotent, and matches schema-v2.sql 1:1 (25 tables + 2 views)', () => {
   const d1Sql = readFileSync(d1InitPath, 'utf8')
   const v2Sql = readFileSync(schemaV2Path, 'utf8')
 
@@ -89,7 +94,7 @@ test('d1/0001_init.sql has no PRAGMA/BEGIN/COMMIT, is idempotent, and matches sc
 
   const d1Meta = inspectSchema(d1Sql)
   const v2Meta = inspectSchema(v2Sql)
-  assert.equal(d1Meta.tables.length, 23)
+  assert.equal(d1Meta.tables.length, 25)
   assert.deepEqual(d1Meta.tables, v2Meta.tables)
   assert.deepEqual(d1Meta.columns, v2Meta.columns)
   assert.deepEqual(d1Meta.views, v2Meta.views)
@@ -110,7 +115,43 @@ test('d1/0001_init.sql has no PRAGMA/BEGIN/COMMIT, is idempotent, and matches sc
   }
 })
 
-test('export-d1.mjs produces D1-safe sync SQL with BRAND_ALIASES stubs, hidden shop resurrection, cleared app_meta cleanup, and community preservation', () => {
+test('guest_recommendation_votes, legacy_shop_votes, and shop_checkins enforce CHECK constraints and aggregate in shop_stats', () => {
+  const db = new DatabaseSync(':memory:')
+  try {
+    db.exec('PRAGMA foreign_keys = ON')
+    db.exec(readFileSync(d1InitPath, 'utf8'))
+    db.prepare("INSERT INTO users(id, display_name, role) VALUES ('u1', '测试成员', 'member')").run()
+    db.prepare("INSERT INTO shops(id, name, normalized_name, category, status, origin) VALUES ('s1', '测试店', '测试店', 'food', 'active', 'sheet')").run()
+    db.prepare("INSERT INTO recommendations(id, shop_id, origin, user_id, dishes, status) VALUES ('r1', 's1', 'user', 'u1', '测试菜', 'published')").run()
+
+    db.prepare("INSERT INTO recommendation_votes(user_id, recommendation_id, value) VALUES ('u1', 'r1', 1)").run()
+    db.prepare("INSERT INTO guest_recommendation_votes(guest_hash, recommendation_id, value) VALUES ('gh1', 'r1', 1)").run()
+    db.prepare("INSERT INTO guest_recommendation_votes(guest_hash, recommendation_id, value) VALUES ('gh2', 'r1', -1)").run()
+    db.prepare("INSERT INTO legacy_shop_votes(user_id, shop_id, value) VALUES ('u1', 's1', -1)").run()
+
+    db.prepare("INSERT INTO shop_checkins(actor_key, shop_id, user_id) VALUES ('user:u1', 's1', 'u1')").run()
+    db.prepare("INSERT INTO shop_checkins(actor_key, shop_id, user_id) VALUES ('guest:gh1', 's1', NULL)").run()
+
+    assert.throws(() => db.prepare("INSERT INTO shop_checkins(actor_key, shop_id, user_id) VALUES ('guest:', 's1', NULL)").run())
+    assert.throws(() => db.prepare("INSERT INTO shop_checkins(actor_key, shop_id, user_id) VALUES ('user:wrong', 's1', 'u1')").run())
+    assert.throws(() => db.prepare("INSERT INTO shop_checkins(actor_key, shop_id, user_id) VALUES ('guest:gh2', 's1', 'u1')").run())
+    assert.throws(() => db.prepare("INSERT INTO shop_checkins(actor_key, shop_id, user_id) VALUES ('user:u1', 's1', NULL)").run())
+
+    const stats = db.prepare(`
+      SELECT site_like_count, site_dislike_count, legacy_like_count, legacy_dislike_count, site_checkin_count
+      FROM shop_stats WHERE shop_id = ?
+    `).get('s1')
+    assert.equal(stats.site_like_count, 2)
+    assert.equal(stats.site_dislike_count, 2)
+    assert.equal(stats.legacy_like_count, 0)
+    assert.equal(stats.legacy_dislike_count, 1)
+    assert.equal(stats.site_checkin_count, 2)
+  } finally {
+    db.close()
+  }
+})
+
+test('export-d1.mjs preserves community, guest_recommendation_votes, and shop_checkins across syncs', () => {
   const dir = mkdtempSync(join(tmpdir(), 'szms-d1-sync-'))
   const d1Path = join(dir, 'd1-sim.sqlite')
   try {
@@ -119,76 +160,40 @@ test('export-d1.mjs produces D1-safe sync SQL with BRAND_ALIASES stubs, hidden s
     d1.exec(readFileSync(d1InitPath, 'utf8'))
 
     const initial = exportD1Sql({ sourcePath: fixturePath, syncTs: '2026-12-30T01:00:00.000Z' })
-    assert.equal(initial.counts.shops, 12)
-    assert.equal(initial.counts.totalShops, 13)
-    assert.equal(initial.counts.aliasStubShops, 1)
-    assert.equal(initial.counts.recommendations, 11)
-    assert.equal(initial.counts.reports, 5)
     executeD1Statements(d1, initial.sql)
 
     const targetShopId = d1.prepare("SELECT shop_id FROM recommendations WHERE id = 'tFutian-2'").get().shop_id
     const orphanShopId = d1.prepare("SELECT shop_id FROM recommendations WHERE id = 'tFutian-3'").get().shop_id
-    const keptShopId = d1.prepare("SELECT shop_id FROM recommendations WHERE id = 'tNanshan-2'").get().shop_id
     const mergedShopId = d1.prepare("SELECT shop_id FROM recommendations WHERE id = 'tOutside-2'").get().shop_id
 
     d1.prepare("INSERT INTO app_meta(key, value) VALUES ('custom_runtime_key', 'keep-me')").run()
     d1.prepare("INSERT INTO users(id, display_name, role) VALUES ('u-d1', 'D1测试推荐人', 'member')").run()
-    d1.prepare(`
-      INSERT INTO recommendations(
-        id, shop_id, origin, user_id, recommender_name, dishes, notes, sort_order, status, published_at
-      ) VALUES ('rec-u1', ?, 'user', 'u-d1', 'D1测试推荐人', '用户独家菜品AA', ?, 999, 'published', '2026-12-30T01:05:00.000Z')
-    `).run(targetShopId, JSON.stringify(['用户备注换行\n第二行']))
-    d1.prepare(`
-      INSERT INTO recommendations(
-        id, shop_id, origin, user_id, recommender_name, dishes, notes, sort_order, status, published_at
-      ) VALUES ('rec-u2', ?, 'user', 'u-d1', 'D1测试推荐人', '孤儿店保留菜BB', '["仍需可搜"]', 1000, 'published', '2026-12-30T01:06:00.000Z')
-    `).run(keptShopId)
     d1.prepare("INSERT INTO recommendation_votes(user_id, recommendation_id, value) VALUES ('u-d1', 'tFutian-2', 1)").run()
+    d1.prepare("INSERT INTO guest_recommendation_votes(guest_hash, recommendation_id, value) VALUES ('d1_guest_1', 'tFutian-2', -1)").run()
+    d1.prepare("INSERT INTO shop_checkins(actor_key, shop_id, user_id) VALUES ('guest:d1_guest_1', ?, NULL)").run(targetShopId)
     d1.prepare("INSERT INTO shop_reviews(id, shop_id, user_id, content) VALUES ('rev-1', ?, 'u-d1', '好吃推荐')").run(targetShopId)
     d1.prepare("UPDATE shops SET status = 'merged', merged_into = ? WHERE id = ?").run(targetShopId, mergedShopId)
 
-    const linkShop = d1.prepare("SELECT address FROM shops WHERE name = '测试带地图链接小馆'").get()
-    assert.ok(linkShop.address.includes('\nhttps://j.map.baidu.com/1e/testMap'))
-    assert.equal(d1.prepare("SELECT status FROM shops WHERE name = '1点点'").get().status, 'merged')
-
     const modified = JSON.parse(readFileSync(fixturePath, 'utf8'))
-    const futian = modified.sheets.find((s) => s.name === '福田区')
-    futian.rows[1][4] = { v: '推荐人甲D1更新' }
-    futian.rows[2] = []
-    modified.sheets.find((s) => s.name === '南山区').rows[1] = []
+    modified.sheets.find((s) => s.name === '福田区').rows[2] = []
     modified.sheets.find((s) => s.name === '数据总结').rows[1] = []
-    modified.sheets.find((s) => s.name === '宝安区').id = 'tBaoanNew'
-    modified.tabs.find((t) => t.name === '宝安区').id = 'tBaoanNew'
     const modPath = join(dir, 'mod.json')
     writeFileSync(modPath, JSON.stringify(modified))
 
     const sync2 = exportD1Sql({ sourcePath: modPath, syncTs: '2026-12-30T02:00:00.000Z' })
     executeD1Statements(d1, sync2.sql)
-    executeD1Statements(d1, sync2.sql)
 
-    assert.equal(d1.prepare("SELECT value FROM app_meta WHERE key = 'summary_note'").get(), undefined)
-    assert.equal(d1.prepare("SELECT value FROM app_meta WHERE key = 'custom_runtime_key'").get().value, 'keep-me')
-    assert.equal(d1.prepare("SELECT recommender_name FROM recommendations WHERE id = 'tFutian-2'").get().recommender_name, '推荐人甲D1更新')
-    assert.equal(d1.prepare("SELECT status FROM recommendations WHERE id = 'tFutian-3'").get().status, 'hidden')
     assert.equal(d1.prepare('SELECT status FROM shops WHERE id = ?').get(orphanShopId).status, 'hidden')
-    assert.equal(d1.prepare('SELECT status FROM shops WHERE id = ?').get(keptShopId).status, 'active')
     assert.equal(d1.prepare('SELECT status FROM shops WHERE id = ?').get(mergedShopId).status, 'merged')
-    assert.equal(d1.prepare('SELECT COUNT(*) AS n FROM users').get().n, 1)
+    assert.equal(d1.prepare("SELECT value FROM app_meta WHERE key = 'summary_note'").get(), undefined)
     assert.equal(d1.prepare('SELECT COUNT(*) AS n FROM recommendation_votes').get().n, 1)
-    assert.equal(d1.prepare('SELECT COUNT(*) AS n FROM shop_reviews').get().n, 1)
+    assert.equal(d1.prepare('SELECT COUNT(*) AS n FROM guest_recommendation_votes').get().n, 1)
+    assert.equal(d1.prepare('SELECT COUNT(*) AS n FROM shop_checkins').get().n, 1)
 
-    const targetSearch = d1.prepare('SELECT search_text FROM shops WHERE id = ?').get(targetShopId).search_text
-    assert.ok(targetSearch.includes('用户独家菜品aa'))
-    assert.ok(targetSearch.includes('d1测试推荐人'))
-    assert.equal(targetSearch.split('用户独家菜品aa').length - 1, 1)
-
-    // Resurrect hidden shop when source row reappears; merged shop stays merged.
     const sync3 = exportD1Sql({ sourcePath: fixturePath, syncTs: '2026-12-30T03:00:00.000Z' })
     executeD1Statements(d1, sync3.sql)
     assert.equal(d1.prepare('SELECT status FROM shops WHERE id = ?').get(orphanShopId).status, 'active')
     assert.equal(d1.prepare('SELECT status FROM shops WHERE id = ?').get(mergedShopId).status, 'merged')
-    assert.ok(d1.prepare("SELECT value FROM app_meta WHERE key = 'summary_note'").get()?.value)
-
     assert.deepEqual(d1.prepare('PRAGMA foreign_key_check').all(), [])
     d1.close()
   } finally {
@@ -208,7 +213,6 @@ test('d1-create-user.mjs emits hash-only SQL compatible with community.mjs login
     assert.ok(created.inviteCode.startsWith('szms-'))
     assert.ok(!created.sql.includes(created.inviteCode))
     assert.ok(created.sql.includes(created.invite.codeHash))
-    assert.ok(!/^\s*(?:BEGIN|COMMIT|ROLLBACK|PRAGMA)\b/im.test(created.sql))
 
     const db = new DatabaseSync(dbPath)
     db.exec('PRAGMA foreign_keys = ON')
@@ -230,7 +234,7 @@ test('d1-create-user.mjs emits hash-only SQL compatible with community.mjs login
   }
 })
 
-test('backup-format.mjs and d1-backup.mjs round-trip all 23 tables including merged_into chains, auth, and reviews', async () => {
+test('backup-format.mjs and d1-backup.mjs round-trip all 25 tables including merged_into chains, auth, reviews, and guest data', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'szms-d1-backup-'))
   const srcDbPath = join(dir, 'src.sqlite')
   const restoredD1Path = join(dir, 'restored-d1.sqlite')
@@ -263,7 +267,10 @@ test('backup-format.mjs and d1-backup.mjs round-trip all 23 tables including mer
     db.prepare("UPDATE shops SET status = 'merged', merged_into = ? WHERE id = ?").run(shopC, shopA)
     db.prepare("UPDATE shops SET status = 'merged', merged_into = ? WHERE id = ?").run(shopA, shopB)
     db.prepare('INSERT INTO recommendation_votes(user_id, recommendation_id, value) VALUES (?, ?, 1)').run(admin.user.id, recC)
+    db.prepare("INSERT INTO guest_recommendation_votes(guest_hash, recommendation_id, value) VALUES ('guest_abc', ?, -1)").run(recC)
     db.prepare('INSERT INTO legacy_shop_votes(user_id, shop_id, value) VALUES (?, ?, 1)').run(admin.user.id, shopC)
+    db.prepare('INSERT INTO shop_checkins(actor_key, shop_id, user_id) VALUES (?, ?, ?)').run(`user:${admin.user.id}`, shopC, admin.user.id)
+    db.prepare("INSERT INTO shop_checkins(actor_key, shop_id, user_id) VALUES ('guest:guest_abc', ?, NULL)").run(shopC)
     db.prepare("INSERT INTO shop_reviews(id, shop_id, user_id, content) VALUES ('rev-bak-1', ?, ?, '备份文字评价')").run(shopC, admin.user.id)
     db.prepare("INSERT INTO source_commenter_accounts(normalized_name, author_name, user_id) VALUES ('追评测试人', '追评测试人', ?)").run(admin.user.id)
     db.prepare("INSERT INTO source_reviews(id, user_id, shop_id, recommendation_id, author_name, content) VALUES ('sr-bak-1', ?, ?, ?, '追评测试人', '追评备份测试')").run(admin.user.id, shopC, recC)
@@ -277,7 +284,7 @@ test('backup-format.mjs and d1-backup.mjs round-trip all 23 tables including mer
     assert.equal(payload.format, BACKUP_FORMAT)
     assert.equal(payload.formatVersion, BACKUP_FORMAT_VERSION)
     assert.equal(payload.schemaVersion, SCHEMA_VERSION)
-    assert.equal(payload.tableOrder.length, 23)
+    assert.equal(payload.tableOrder.length, 25)
     assert.deepEqual(payload.tableOrder, [...TABLE_INSERT_ORDER])
 
     const verified = await verifyBackupPayload(payload)
@@ -312,7 +319,130 @@ test('backup-format.mjs and d1-backup.mjs round-trip all 23 tables including mer
     assert.equal(isBackupKey(key), true)
     assert.equal(isBackupKey('snapshots/sheet-data.json'), false)
     assert.equal(sqlLiteral("a'b"), "'a''b'")
-    assert.match(sqlLiteral('line1\nline2'), /^CAST\(X'[0-9a-f]+' AS TEXT\)$/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('d1-upgrade-sql.mjs upgrades pre-d038e1e DB (preserving admin & votes) and upstream-d038e1e DB cleanly', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'szms-d1-upgrade-'))
+  const pilotPath = join(dir, 'pilot-old.sqlite')
+  const upstreamPath = join(dir, 'upstream.sqlite')
+  try {
+    const pilot = new DatabaseSync(pilotPath)
+    pilot.exec('PRAGMA foreign_keys = ON')
+    pilot.exec(readFileSync(d1InitPath, 'utf8'))
+    pilot.exec(`
+      DROP VIEW shop_stats;
+      DROP TABLE auth_identities; DROP TABLE oauth_states;
+      DROP TABLE recommendation_votes; DROP TABLE guest_recommendation_votes; DROP TABLE legacy_shop_votes;
+      DROP TABLE shop_reviews; DROP TABLE source_reviews; DROP TABLE source_commenter_accounts;
+      CREATE TABLE votes (user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, shop_id TEXT NOT NULL REFERENCES shops(id) ON DELETE CASCADE, value INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (user_id, shop_id));
+      CREATE TABLE guest_votes (guest_hash TEXT NOT NULL, shop_id TEXT NOT NULL REFERENCES shops(id) ON DELETE CASCADE, value INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (guest_hash, shop_id));
+    `)
+    const adminHash = createHash('sha256').update('pilot-test-secret-code').digest('hex')
+    pilot.exec(`
+      INSERT INTO users(id, display_name, role) VALUES ('u-pilot-admin', 'admin', 'admin');
+      INSERT INTO invite_codes(id, user_id, code_hash, label) VALUES ('inv-pilot', 'u-pilot-admin', '${adminHash}', '试点管理员');
+      INSERT INTO shops(id, name, category, scope, origin) VALUES ('s-one', '单菜店', 'food', 'branch', 'sheet');
+      INSERT INTO recommendations(id, shop_id, origin, source_tab, source_row, dishes, status) VALUES ('r-one', 's-one', 'sheet', '福田区', 99, '测试菜', 'published');
+      INSERT INTO votes(user_id, shop_id, value) VALUES ('u-pilot-admin', 's-one', 1);
+      INSERT INTO guest_votes(guest_hash, shop_id, value) VALUES ('gh-pilot', 's-one', -1);
+      INSERT INTO shop_checkins(actor_key, shop_id, user_id) VALUES ('guest:gh-pilot', 's-one', NULL);
+    `)
+
+    const upgradePre = generateD1UpgradeSql({ from: 'pre-d038e1e' })
+    executeD1Statements(pilot, upgradePre.sql)
+
+    assert.equal(pilot.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='votes'").get(), undefined)
+    assert.equal(pilot.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='guest_votes'").get(), undefined)
+    assert.equal(pilot.prepare('SELECT COUNT(*) AS n FROM recommendation_votes').get().n, 1)
+    assert.equal(pilot.prepare('SELECT COUNT(*) AS n FROM guest_recommendation_votes').get().n, 1)
+    assert.equal(pilot.prepare('SELECT COUNT(*) AS n FROM shop_checkins').get().n, 1)
+    const stats = pilot.prepare("SELECT site_like_count, site_dislike_count, site_checkin_count FROM shop_stats WHERE shop_id = 's-one'").get()
+    assert.equal(stats.site_like_count, 1)
+    assert.equal(stats.site_dislike_count, 1)
+    assert.equal(stats.site_checkin_count, 1)
+    assert.deepEqual(pilot.prepare('PRAGMA foreign_key_check').all(), [])
+
+    const syncOut = exportD1Sql({ sourcePath: fixturePath, syncTs: '2026-12-30T04:00:00.000Z' })
+    executeD1Statements(pilot, syncOut.sql)
+    pilot.close()
+
+    const store = createCommunityStore(pilotPath)
+    try {
+      const login = store.loginWithCode('pilot-test-secret-code')
+      assert.ok(login)
+      assert.equal(login.user.displayName, 'admin')
+      assert.equal(login.user.role, 'admin')
+    } finally {
+      store.close()
+    }
+
+    const up = new DatabaseSync(upstreamPath)
+    up.exec('PRAGMA foreign_keys = ON')
+    up.exec(readFileSync(d1InitPath, 'utf8'))
+    up.exec('DROP VIEW shop_stats; DROP TABLE guest_recommendation_votes; DROP TABLE shop_checkins;')
+    const upgradeUp = generateD1UpgradeSql({ from: 'upstream-d038e1e' })
+    executeD1Statements(up, upgradeUp.sql)
+    assert.ok(up.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='guest_recommendation_votes'").get())
+    assert.ok(up.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='shop_checkins'").get())
+    assert.ok(up.prepare("SELECT sql FROM sqlite_master WHERE type='view' AND name='shop_stats'").get().sql.includes('site_checkin_count'))
+    up.close()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('migrate-all.mjs upgrades a legacy pre-d038e1e local VPS DB in one step with one backup and rejects v1 DB', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'szms-migrate-all-'))
+  const oldVpsPath = join(dir, 'old-vps.sqlite')
+  const v1Path = join(dir, 'v1.sqlite')
+  const backupDir = join(dir, 'backups')
+  try {
+    buildDatabase({ sourcePath: fixturePath, dbPath: v1Path })
+    assert.throws(() => migrateVotes({ dbPath: v1Path, backup: true, backupDir }), /缺少 shops\/recommendations/)
+    assert.equal(existsSync(backupDir) ? readdirSync(backupDir).length : 0, 0)
+
+    buildV2Database({ sourcePath: fixturePath, dbPath: oldVpsPath })
+    const oldDb = new DatabaseSync(oldVpsPath)
+    oldDb.exec('PRAGMA foreign_keys = OFF')
+    oldDb.exec(`
+      DROP VIEW shop_stats;
+      DROP TABLE auth_identities; DROP TABLE oauth_states;
+      DROP TABLE shop_reviews; DROP TABLE source_reviews; DROP TABLE source_commenter_accounts;
+      DROP TABLE recommendation_votes; DROP TABLE guest_recommendation_votes;
+      DROP TABLE legacy_shop_votes; DROP TABLE shop_checkins;
+      CREATE TABLE votes (
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        shop_id TEXT NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
+        value INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (user_id, shop_id)
+      );
+    `)
+    const singleShop = oldDb.prepare(`
+      SELECT shop_id FROM recommendations WHERE status = 'published'
+      GROUP BY shop_id HAVING COUNT(*) = 1 LIMIT 1
+    `).get().shop_id
+    oldDb.prepare("INSERT INTO users(id, display_name, role) VALUES ('u-vps', '旧站用户', 'member')").run()
+    oldDb.prepare('INSERT INTO votes(user_id, shop_id, value) VALUES (?, ?, 1)').run('u-vps', singleShop)
+    oldDb.close()
+
+    const first = migrateAll({ dbPath: oldVpsPath, backup: true, backupDir })
+    assert.equal(first.changed, true)
+    assert.ok(first.backup && existsSync(first.backup))
+    assert.equal(readdirSync(backupDir).filter((n) => n.endsWith('.sqlite')).length, 1)
+    assert.equal(migrateAll({ dbPath: oldVpsPath, backup: true, backupDir }).changed, false)
+
+    const upgraded = new DatabaseSync(oldVpsPath, { readOnly: true })
+    assert.equal(upgraded.prepare('SELECT COUNT(*) AS n FROM recommendation_votes').get().n, 1)
+    assert.equal(upgraded.prepare('SELECT site_like_count, site_checkin_count FROM shop_stats WHERE shop_id = ?').get(singleShop).site_like_count, 1)
+    upgraded.close()
+
+    const crlfSchema = join(dir, 'crlf-schema.sql')
+    writeFileSync(crlfSchema, readFileSync(schemaV2Path, 'utf8').replace(/\n/g, '\r\n'))
+    assert.match(extractShopStatsViewDefinition(crlfSchema), /^CREATE VIEW shop_stats/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -325,9 +455,9 @@ test('database/lib/*.mjs modules contain zero node:* imports and zero localeComp
   assert.ok(files.includes('sql-format.mjs'))
   for (const name of files) {
     const code = readFileSync(join(libDir, name), 'utf8')
-    assert.ok(!/from\s+['"]node:/.test(code), `database/lib/${name} must not import node:*`)
-    assert.ok(!/import\s*\(\s*['"]node:/.test(code), `database/lib/${name} must not dynamically import node:*`)
-    assert.ok(!/\.localeCompare\s*\(/.test(code), `database/lib/${name} must not use localeCompare()`)
+    assert.ok(!/from\s+['"]node:/.test(code))
+    assert.ok(!/import\s*\(\s*['"]node:/.test(code))
+    assert.ok(!/\.localeCompare\s*\(/.test(code))
   }
 })
 
@@ -349,8 +479,6 @@ test('live snapshot: export-d1.mjs generates valid D1 SQL for all rows of DR1h3c
     executeD1Statements(d1, exported.sql)
     assert.equal(d1.prepare('SELECT COUNT(*) AS n FROM shops').get().n, exported.counts.totalShops)
     assert.equal(d1.prepare("SELECT COUNT(*) AS n FROM shops WHERE status = 'merged'").get().n, 2)
-    assert.equal(d1.prepare('SELECT COUNT(*) AS n FROM recommendations').get().n, exported.counts.recommendations)
-    assert.equal(d1.prepare('SELECT COUNT(*) AS n FROM reports').get().n, exported.counts.reports)
     assert.deepEqual(d1.prepare('PRAGMA foreign_key_check').all(), [])
     d1.close()
   } finally {

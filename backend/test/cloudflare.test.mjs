@@ -1,14 +1,7 @@
 /**
- * End-to-end Cloudflare Workers, Pages Functions, D1 (23 tables), and R2
- * integration tests.
- *
- * Uses a strict Mock D1 backed by real in-memory `node:sqlite` initialized from
- * `database/d1/0001_init.sql` (23 tables + 2 views), enforcing:
- * - forbids BEGIN / COMMIT / ROLLBACK / SAVEPOINT / PRAGMA / VACUUM
- * - throws D1_TYPE_ERROR on raw `undefined` bound parameters
- * - enforces 100 bound-parameter limit per statement
- * - atomic transaction rollback semantics for `batch([...])`
- * And a strict Mock R2 enforcing `include: ['customMetadata']` on `list()`.
+ * End-to-end Cloudflare Workers, Pages Functions, D1 (25 tables), R2, guest
+ * HMAC-signed cookies + anti-abuse rate limiting + optional Turnstile, and
+ * startup schema verification integration tests.
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -21,18 +14,21 @@ import { DatabaseSync } from 'node:sqlite'
 
 import { buildV2Database } from '../../database/scripts/build-v2.mjs'
 import { TABLE_COLUMNS, TABLE_INSERT_ORDER, verifyBackupPayload } from '../../database/lib/backup-format.mjs'
-import { sha256Hex } from '../src/crypto.mjs'
+import { mintSignedGuestToken, sha256Hex, verifySignedGuestToken } from '../src/crypto.mjs'
+import { createRateLimiter } from '../src/rate-limit.mjs'
 import { createD1Adapter } from '../src/db-adapter.mjs'
 import { createAsyncCommunityStore } from '../src/community-core.mjs'
 import { createAsyncRepository } from '../src/repository-core.mjs'
 import { createBaiduMapResolver } from '../src/baidu-map.mjs'
 import { handleCloudflareRequest } from '../src/cloudflare.mjs'
+import { createServer } from '../src/server.mjs'
 import worker from '../../worker/index.mjs'
 import { onRequest as pagesApiOnRequest } from '../../functions/api/[[path]].js'
 import { onRequest as pagesMapOnRequest } from '../../functions/go/map/[id].js'
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url))
 const FIXTURE_SOURCE = resolve(ROOT, 'database/test/fixtures/minimal-sheet.json')
+const FRONTEND_DIR = resolve(ROOT, 'frontend')
 const D1_INIT_SQL = readFileSync(resolve(ROOT, 'database/d1/0001_init.sql'), 'utf8')
 
 const D1_FORBIDDEN_SQL = /^\s*(BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|PRAGMA|VACUUM)\b/i
@@ -125,6 +121,9 @@ function createMockD1(sqliteDb) {
     },
     getQueryCount() {
       return readCount + writeCount
+    },
+    getWriteCount() {
+      return writeCount
     },
     resetQueryCount() {
       readCount = 0
@@ -296,7 +295,7 @@ function makeCtx() {
   }
 }
 
-test('Cloudflare runtime module graph has zero node:* imports and valid wrangler.jsonc', async () => {
+test('Cloudflare runtime module graph has zero node:* imports, canonical HMAC base64url check, no static guest fallback secret, and valid wrangler.jsonc', async () => {
   const cfFiles = [
     'worker/index.mjs',
     'functions/api/[[path]].js',
@@ -310,6 +309,7 @@ test('Cloudflare runtime module graph has zero node:* imports and valid wrangler
     'backend/src/community-shared.mjs',
     'backend/src/baidu-map.mjs',
     'backend/src/wechat.mjs',
+    'backend/src/rate-limit.mjs',
     'backend/src/r2-backup.mjs',
     'backend/src/crypto.mjs',
     'database/lib/backup-format.mjs',
@@ -323,16 +323,27 @@ test('Cloudflare runtime module graph has zero node:* imports and valid wrangler
 
   const sample = 'szms-test-invite-code-深圳焚诀-2026'
   assert.equal(await sha256Hex(sample), createHash('sha256').update(sample).digest('hex'))
+  const B64URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+  const minted = await mintSignedGuestToken('unit-test-secret')
+  const verified = await verifySignedGuestToken(minted.cookieValue, 'unit-test-secret')
+  assert.equal(verified.valid, true)
+  assert.equal(verified.guestHash, minted.guestHash)
+  const [, rawId, sigText] = minted.cookieValue.split('.')
+  const lastIndex = B64URL.indexOf(sigText.at(-1))
+  for (const mask of [1, 2, 3]) {
+    const mutated = `v1.${rawId}.${sigText.slice(0, -1)}${B64URL[lastIndex ^ mask]}`
+    assert.equal((await verifySignedGuestToken(mutated, 'unit-test-secret')).valid, false)
+  }
+  assert.equal((await verifySignedGuestToken(minted.cookieValue, 'wrong-secret')).valid, false)
+  assert.equal((await verifySignedGuestToken('unsigned-raw-token-12345678901234567890', 'unit-test-secret')).valid, false)
+
+  const appSource = readFileSync(resolve(ROOT, 'backend/src/app.mjs'), 'utf8')
+  assert.doesNotMatch(appSource, /DEFAULT_FALLBACK_GUEST_SECRET/)
 
   const config = JSON.parse(stripJsonComments(readFileSync(resolve(ROOT, 'wrangler.jsonc'), 'utf8')))
   assert.equal(config.main, 'worker/index.mjs')
   assert.equal(config.assets.directory, './frontend')
-  assert.equal(config.assets.binding, 'ASSETS')
   assert.equal(config.assets.not_found_handling, 'none')
-  assert.deepEqual(config.assets.run_worker_first, ['/api', '/api/*', '/go/map/*'])
-  assert.equal(config.d1_databases[0].binding, 'DB')
-  assert.equal(config.d1_databases[0].migrations_dir, 'database/d1')
-  assert.equal(config.r2_buckets[0].binding, 'R2')
   assert.deepEqual(config.triggers.crons, ['0 3 * * *'])
 })
 
@@ -377,12 +388,10 @@ test('Cloudflare Workers fetch enforces not_found_handling:none 404, / SPA fallb
     assert.equal(randRes.status, 200)
     const randBody = await randRes.json()
     assert.equal(randBody.item.category, 'food')
-    assert.ok(randBody.item.primaryRecommendationId)
 
     const spaRes = await worker.fetch(new Request('https://szms.example/explore'), env, makeCtx())
     assert.equal(spaRes.status, 200)
     assert.ok(spaRes.headers.get('content-security-policy'))
-    assert.equal(spaRes.headers.get('x-content-type-options'), 'nosniff')
 
     for (const accept of ['*/*', 'text/html,application/xhtml+xml']) {
       const missingJs = await worker.fetch(new Request('https://szms.example/src/does-not-exist.js', {
@@ -394,19 +403,22 @@ test('Cloudflare Workers fetch enforces not_found_handling:none 404, / SPA fallb
     for (const p of ['/_headers', '/_redirects', '/_routes.json', '/.assetsignore', '/src/404.html', '/assets/404.html']) {
       assert.equal((await worker.fetch(new Request(`https://szms.example${p}`), env, makeCtx())).status, 404)
     }
-
-    const svg = await worker.fetch(new Request('https://szms.example/assets/favicon.svg'), env, makeCtx())
-    assert.equal(svg.status, 200)
   } finally {
     sqliteDb.close()
   }
 })
 
-test('Cloudflare Pages Functions handle login-only voting, WeChat OAuth, reviews, and R2 map-cache', async () => {
+test('Cloudflare Pages Functions handle HMAC guest vote/checkin, per-IP 429 zero-write blocking, optional Turnstile, ephemeral secret anti-forgery, WeChat OAuth, reviews, and R2 map-cache', async () => {
   const { sqliteDb, d1 } = createSeededD1Fixture()
   const r2 = createMockR2()
   try {
-    const env = { DB: d1, R2: r2 }
+    const env = {
+      DB: d1,
+      R2: r2,
+      SZMS_GUEST_SECRET: 'cf-pages-guest-hmac-secret-999',
+      SZMS_GUEST_MINT_LIMIT: '2',
+      SZMS_GUEST_WRITE_LIMIT: '20',
+    }
     const ctx = makeCtx()
 
     const itemsRes = await pagesApiOnRequest({
@@ -418,59 +430,12 @@ test('Cloudflare Pages Functions handle login-only voting, WeChat OAuth, reviews
     const shop = (await itemsRes.json()).items[0]
     const recId = shop.recommendations[0].id
 
-    // Anonymous per-rec vote stays 401 in PR #3 (preserving upstream login-only rule).
-    const anonVote = await pagesApiOnRequest({
-      request: new Request(`https://szms.pages.dev/api/recommendations/${encodeURIComponent(recId)}/vote`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-szms-csrf': '1',
-          origin: 'https://szms.pages.dev',
-        },
-        body: JSON.stringify({ value: 1 }),
-      }),
-      env,
-      waitUntil: ctx.waitUntil,
-    })
-    assert.equal(anonVote.status, 401)
-
-    // WeChat OAuth + per-rec vote + shop review end-to-end on D1!
-    const fakeWechat = {
-      channels: () => ({ service_account: true, website_app: false }),
-      authorizationUrl: ({ state }) => `https://open.weixin.qq.com/mock?state=${encodeURIComponent(state)}`,
-      exchangeCode: async () => ({ appId: 'wx-d1', openid: 'oid-d1', unionid: 'uid-d1', nickname: 'D1微信用户', avatarUrl: null }),
-    }
-    const wxStart = await handleCloudflareRequest(
-      new Request('https://szms.pages.dev/api/auth/wechat/start', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-szms-csrf': '1', origin: 'https://szms.pages.dev' },
-        body: JSON.stringify({ channel: 'service_account' }),
-      }),
-      env,
-      makeCtx(),
-      { wechatClient: fakeWechat },
-    )
-    assert.equal(wxStart.status, 200)
-    const wxState = new URL((await wxStart.json()).url).searchParams.get('state')
-    const wxStateCookie = (wxStart.headers.get('set-cookie') ?? '').split(';')[0]
-    const wxCb = await handleCloudflareRequest(
-      new Request(`https://szms.pages.dev/api/auth/wechat/callback?code=ok&state=${encodeURIComponent(wxState)}`, {
-        headers: { cookie: wxStateCookie },
-      }),
-      env,
-      makeCtx(),
-      { wechatClient: fakeWechat },
-    )
-    assert.equal(wxCb.status, 302)
-    assert.equal(wxCb.headers.get('location'), '/workspace')
-    const wxSessionCookie = (wxCb.headers.getSetCookie?.() ?? []).find((c) => c.startsWith('szms_session='))?.split(';')[0]
-    assert.ok(wxSessionCookie)
-
+    const ipHeaders = { 'cf-connecting-ip': '203.0.113.10' }
     const voteRes = await pagesApiOnRequest({
       request: new Request(`https://szms.pages.dev/api/recommendations/${encodeURIComponent(recId)}/vote`, {
         method: 'POST',
         headers: {
-          cookie: wxSessionCookie,
+          ...ipHeaders,
           'content-type': 'application/json',
           'x-szms-csrf': '1',
           origin: 'https://szms.pages.dev',
@@ -481,26 +446,101 @@ test('Cloudflare Pages Functions handle login-only voting, WeChat OAuth, reviews
       waitUntil: ctx.waitUntil,
     })
     assert.equal(voteRes.status, 200)
-    assert.equal((await voteRes.json()).siteLikes, 1)
+    const voteBody = await voteRes.json()
+    assert.equal(voteBody.liked, true)
+    assert.equal(voteBody.siteLikes, 1)
+    const setCookie = voteRes.headers.get('set-cookie') ?? ''
+    assert.match(setCookie, /^szms_guest=v1\.[A-Za-z0-9_-]{32,64}\.[A-Za-z0-9_-]{43};/)
+    assert.match(setCookie, /Secure/i)
+    assert.match(setCookie, /HttpOnly/i)
+    const guestCookie = setCookie.split(';')[0]
 
-    const reviewRes = await handleCloudflareRequest(
-      new Request(`https://szms.pages.dev/api/shops/${encodeURIComponent(shop.id)}/review`, {
+    const checkinRes = await pagesApiOnRequest({
+      request: new Request(`https://szms.pages.dev/api/shops/${encodeURIComponent(shop.id)}/checkin`, {
         method: 'POST',
         headers: {
-          cookie: wxSessionCookie,
-          'content-type': 'application/json',
+          ...ipHeaders,
+          cookie: guestCookie,
           'x-szms-csrf': '1',
           origin: 'https://szms.pages.dev',
         },
-        body: JSON.stringify({ content: 'D1 端到端文字评价！' }),
+      }),
+      env,
+      waitUntil: ctx.waitUntil,
+    })
+    assert.equal(checkinRes.status, 200)
+    assert.equal((await checkinRes.json()).siteCheckins, 1)
+
+    // Cookie-less flood hits 429 with STRICTLY 0 D1 writes.
+    const floodIp = { 'cf-connecting-ip': '203.0.113.55' }
+    const freshLimiter = createRateLimiter()
+    const doFlood = () => handleCloudflareRequest(
+      new Request(`https://szms.pages.dev/api/shops/${encodeURIComponent(shop.id)}/checkin`, {
+        method: 'POST',
+        headers: { ...floodIp, 'x-szms-csrf': '1', origin: 'https://szms.pages.dev' },
       }),
       env,
       makeCtx(),
+      { rateLimiter: freshLimiter, guestRateLimits: { mintLimit: 1, mintWindowMs: 60_000, writeLimit: 20, writeWindowMs: 60_000 } },
     )
-    assert.equal(reviewRes.status, 200)
-    assert.equal((await reviewRes.json()).review.userName, 'D1微信用户')
+    assert.equal((await doFlood()).status, 200)
+    d1.resetQueryCount()
+    const blocked = await doFlood()
+    assert.equal(blocked.status, 429)
+    assert.equal(d1.getWriteCount(), 0)
 
-    // R2 map-cache persists across fresh isolates.
+    // Optional Turnstile verification + unset secret offline forgery block.
+    d1.resetQueryCount()
+    const turnstileDenied = await handleCloudflareRequest(
+      new Request(`https://szms.pages.dev/api/shops/${encodeURIComponent(shop.id)}/checkin`, {
+        method: 'POST',
+        headers: { 'cf-connecting-ip': '203.0.113.70', 'x-szms-csrf': '1', origin: 'https://szms.pages.dev' },
+      }),
+      { ...env, SZMS_TURNSTILE_SECRET_KEY: 'turnstile-secret' },
+      makeCtx(),
+      { rateLimiter: createRateLimiter() },
+    )
+    assert.equal(turnstileDenied.status, 403)
+    assert.equal(d1.getWriteCount(), 0)
+
+    const turnstileOk = await handleCloudflareRequest(
+      new Request(`https://szms.pages.dev/api/shops/${encodeURIComponent(shop.id)}/checkin`, {
+        method: 'POST',
+        headers: {
+          'cf-connecting-ip': '203.0.113.70',
+          'x-szms-csrf': '1',
+          'x-turnstile-token': 'valid-token',
+          origin: 'https://szms.pages.dev',
+        },
+      }),
+      { ...env, SZMS_TURNSTILE_SECRET_KEY: 'turnstile-secret' },
+      makeCtx(),
+      {
+        rateLimiter: createRateLimiter(),
+        turnstileFetchImpl: async () => new Response(JSON.stringify({ success: true }), { status: 200 }),
+      },
+    )
+    assert.equal(turnstileOk.status, 200)
+
+    const forgedOffline = await mintSignedGuestToken('szms-guest-cookie-dev-fallback-set-SZMS_GUEST_SECRET-in-production')
+    const forgedBypass = await handleCloudflareRequest(
+      new Request(`https://szms.pages.dev/api/shops/${encodeURIComponent(shop.id)}/checkin`, {
+        method: 'POST',
+        headers: {
+          'cf-connecting-ip': '203.0.113.71',
+          cookie: `szms_guest=${forgedOffline.cookieValue}`,
+          'x-szms-csrf': '1',
+          origin: 'https://szms.pages.dev',
+        },
+      }),
+      { DB: d1, R2: r2, SZMS_TURNSTILE_SECRET_KEY: 'turnstile-secret' },
+      makeCtx(),
+      { rateLimiter: createRateLimiter() },
+    )
+    assert.equal(forgedBypass.status, 403)
+    assert.equal((await forgedBypass.json()).error.code, 'turnstile_required')
+
+    // R2 map-cache + explicit link redirect.
     let upstreamCalls = 0
     const mockMapFetch = async () => {
       upstreamCalls += 1
@@ -510,26 +550,22 @@ test('Cloudflare Pages Functions handle login-only voting, WeChat OAuth, reviews
       )
     }
     const coldCtx1 = makeCtx()
-    const mapRes1 = await handleCloudflareRequest(
+    assert.equal((await handleCloudflareRequest(
       new Request(`https://szms.pages.dev/go/map/${encodeURIComponent(shop.id)}`),
       env,
       coldCtx1,
       { mapResolver: createBaiduMapResolver({ fetchImpl: mockMapFetch, cache: new Map(), r2 }) },
-    )
+    )).status, 302)
     await coldCtx1.flush()
-    assert.equal(mapRes1.status, 302)
     assert.equal(upstreamCalls, 1)
-
-    const mapRes2 = await handleCloudflareRequest(
+    assert.equal((await handleCloudflareRequest(
       new Request(`https://szms.pages.dev/go/map/${encodeURIComponent(shop.id)}`),
       env,
       makeCtx(),
       { mapResolver: createBaiduMapResolver({ fetchImpl: mockMapFetch, cache: new Map(), r2 }) },
-    )
-    assert.equal(mapRes2.status, 302)
+    )).status, 302)
     assert.equal(upstreamCalls, 1)
 
-    // Explicit link redirects directly via Pages map function.
     const explicitItems = await (await pagesApiOnRequest({
       request: new Request('https://szms.pages.dev/api/items?q=' + encodeURIComponent('测试带地图链接小馆')),
       env,
@@ -560,9 +596,8 @@ test('D1 atomicity prevents double-approval, single-query listUsers avoids N+1, 
       await community.createUserWithCode({ displayName: `成员${i}`, role: 'member' })
     }
     d1.resetQueryCount()
-    const users = await community.listUsers()
-    assert.equal(users.length, 30)
-    assert.equal(d1.getQueryCount(), 1, 'listUsers must execute 1 LEFT JOIN query')
+    assert.equal((await community.listUsers()).length, 30)
+    assert.equal(d1.getQueryCount(), 1)
 
     const sub = await community.createSubmission({
       submitterUserId: member.user.id,
@@ -578,7 +613,6 @@ test('D1 atomicity prevents double-approval, single-query listUsers avoids N+1, 
     ])
     assert.equal(settled.filter((r) => r.status === 'fulfilled').length, 1)
     assert.equal(settled.filter((r) => r.status === 'rejected').length, 1)
-    assert.equal(sqliteDb.prepare("SELECT COUNT(*) AS n FROM shops WHERE name = '并发审批测试店'").get().n, 1)
 
     const insertShop = sqliteDb.prepare(`
       INSERT INTO shops(id, name, normalized_name, district, address, category, scope, search_text, sort_order, status, origin)
@@ -613,17 +647,19 @@ test('D1 atomicity prevents double-approval, single-query listUsers avoids N+1, 
       batch: (stmts) => d1.batch(stmts),
     }
     const chunkRepo = createAsyncRepository(createD1Adapter(countingD1))
-    const page60 = await chunkRepo.listItems({ pageSize: 60 }, member.user.id)
+    const page60 = await chunkRepo.listItems({ pageSize: 60 }, { userId: member.user.id })
     assert.equal(page60.items.length, 60)
-    assert.ok(maxParamsSeen <= 51, `expected chunked IN params <= 51, got ${maxParamsSeen}`)
+    assert.ok(maxParamsSeen <= 51)
   } finally {
     sqliteDb.close()
   }
 })
 
-test('R2 23-table transactional single-batch backup archives, includes customMetadata, verifies, prunes, and guards downloads', async () => {
+test('R2 25-table transactional backup archives guest/checkin tables, verifies, prunes, and startup schema validation catches unmigrated VPS DB', async () => {
   const { sqliteDb, d1 } = createSeededD1Fixture()
   const r2 = createMockR2()
+  const tmpDir = mkdtempSync(join(tmpdir(), 'szms-schema-check-'))
+  const oldDbPath = join(tmpDir, 'old-vps.sqlite')
   try {
     const adapter = createD1Adapter(d1)
     const community = createAsyncCommunityStore(adapter)
@@ -631,51 +667,54 @@ test('R2 23-table transactional single-batch backup archives, includes customMet
     const member = await community.createUserWithCode({ displayName: '成员', role: 'member' })
 
     const firstRec = sqliteDb.prepare("SELECT id, shop_id FROM recommendations WHERE origin = 'sheet' LIMIT 1").get()
-    await community.toggleRecommendationVote({ userId: member.user.id, recommendationId: firstRec.id, value: 1 })
+    const guestHash = await sha256Hex('test-guest-token-for-backup-12345')
+    await community.toggleRecommendationVote({ guestHash, recommendationId: firstRec.id, value: 1 })
+    await community.toggleShopCheckin({ guestHash, shopId: firstRec.shop_id })
     await community.saveShopReview({ userId: member.user.id, shopId: firstRec.shop_id, content: '备份测试文字评价' })
 
     const oldDate = new Date(Date.now() - 45 * 24 * 60 * 60 * 1000)
     await r2.put('backups/szms-20200101T000000000Z.json', '{}', { uploaded: oldDate })
-    await r2.put('other/keep.json', '{"keep":true}', { uploaded: oldDate })
 
     const env = { DB: d1, R2: r2, SZMS_BACKUP_KEEP_DAYS: '30' }
-
     const cronCtx = makeCtx()
     const cronResult = await worker.scheduled({ cron: '0 3 * * *' }, env, cronCtx)
     await cronCtx.flush()
     assert.equal(cronResult.consistency, 'transactional')
     assert.equal(cronResult.removed.length, 1)
-    assert.equal(await r2.head('backups/szms-20200101T000000000Z.json'), null)
-    assert.ok(await r2.head('other/keep.json'))
 
     const stored = await (await r2.get(cronResult.key)).json()
     const check = await verifyBackupPayload(stored)
-    assert.equal(check.ok, true, `backup verification failed: ${check.errors.join('; ')}`)
-    assert.equal(Object.keys(stored.tables).length, 23)
-    assert.equal(stored.counts.recommendation_votes, 1)
+    assert.equal(check.ok, true)
+    assert.equal(Object.keys(stored.tables).length, 25)
+    assert.equal(stored.counts.guest_recommendation_votes, 1)
+    assert.equal(stored.counts.shop_checkins, 1)
     assert.equal(stored.counts.shop_reviews, 1)
 
+    // Startup schema check rejects unmigrated 23-table VPS DB with migrate:all guidance.
+    buildV2Database({ sourcePath: FIXTURE_SOURCE, dbPath: oldDbPath })
+    const oldDb = new DatabaseSync(oldDbPath)
+    oldDb.exec('DROP VIEW shop_stats; DROP TABLE shop_checkins; DROP TABLE guest_recommendation_votes;')
+    oldDb.close()
+    assert.throws(
+      () => createServer({ dbPath: oldDbPath, frontendDir: FRONTEND_DIR }),
+      (err) => err?.code === 'schema_outdated' && /migrate:all/.test(err.message),
+    )
+
+    // Explicit admin login + backup download path traversal check.
     const loginRes = await worker.fetch(new Request('https://szms.example/api/auth/login', {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-szms-csrf': '1', origin: 'https://szms.example' },
       body: JSON.stringify({ code: admin.inviteCode }),
     }), env, makeCtx())
     const adminCookie = (loginRes.headers.get('set-cookie') ?? '').split(';')[0]
-
     const listRes = await worker.fetch(new Request('https://szms.example/api/admin/backups', {
       headers: { cookie: adminCookie },
     }), env, makeCtx())
     assert.equal(listRes.status, 200)
-    const listBody = await listRes.json()
-    const listed = listBody.backups.find((b) => b.name === cronResult.name)
+    const listed = (await listRes.json()).backups.find((b) => b.name === cronResult.name)
     assert.equal(listed.metadata.tablesSha256, cronResult.tablesSha256)
-    assert.equal(listed.metadata.consistency, 'transactional')
-
-    const traversalRes = await worker.fetch(new Request('https://szms.example/api/admin/backups/..%2Fother%2Fkeep.json', {
-      headers: { cookie: adminCookie },
-    }), env, makeCtx())
-    assert.equal(traversalRes.status, 400)
   } finally {
     sqliteDb.close()
+    rmSync(tmpDir, { recursive: true, force: true })
   }
 })

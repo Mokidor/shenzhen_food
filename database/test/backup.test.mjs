@@ -14,7 +14,7 @@ const fixturePath = fileURLToPath(new URL('./fixtures/minimal-sheet.json', impor
 const liveSourcePath = fileURLToPath(new URL('../source/sheet-data.json', import.meta.url))
 const activeSourcePath = existsSync(liveSourcePath) ? liveSourcePath : fixturePath
 
-test('backups are consistent, include community data, and pruning keeps recent files', () => {
+test('backups are consistent, include community & guest data, and pruning keeps recent files', () => {
   const dir = mkdtempSync(join(tmpdir(), 'szms-backup-'))
   const dbPath = join(dir, 'runtime.sqlite')
   const backupDir = join(dir, 'backups')
@@ -29,6 +29,10 @@ test('backups are consistent, include community data, and pruning keeps recent f
 
     const runtime = new DatabaseSync(dbPath)
     assert.equal(runtime.prepare('PRAGMA journal_mode').get().journal_mode, 'wal')
+    const firstShopId = runtime.prepare("SELECT id FROM shops WHERE origin = 'sheet' AND status = 'active' LIMIT 1").get().id
+    const firstRecId = runtime.prepare("SELECT id FROM recommendations WHERE origin = 'sheet' LIMIT 1").get().id
+    runtime.prepare("INSERT INTO guest_recommendation_votes(guest_hash, recommendation_id, value) VALUES ('backup_guest', ?, 1)").run(firstRecId)
+    runtime.prepare("INSERT INTO shop_checkins(actor_key, shop_id, user_id) VALUES ('guest:backup_guest', ?, NULL)").run(firstShopId)
     runtime.close()
 
     const first = backupDatabase({ dbPath, backupDir, keepDays: 30 })
@@ -38,6 +42,8 @@ test('backups are consistent, include community data, and pruning keeps recent f
     const backup = new DatabaseSync(first.path, { readOnly: true })
     assert.equal(backup.prepare('PRAGMA integrity_check').get().integrity_check, 'ok')
     assert.equal(backup.prepare('SELECT COUNT(*) AS n FROM users').get().n, 1)
+    assert.equal(backup.prepare('SELECT COUNT(*) AS n FROM guest_recommendation_votes').get().n, 1)
+    assert.equal(backup.prepare('SELECT COUNT(*) AS n FROM shop_checkins').get().n, 1)
     assert.equal(backup.prepare("SELECT COUNT(*) AS n FROM shops WHERE origin = 'sheet'").get().n, built.totalShops)
     backup.close()
 

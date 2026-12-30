@@ -26,7 +26,7 @@ function placeStats(item, { scoped = false } = {}) {
     parts.push(h('span', { class: 'place-stat place-stat--bad', title: '拉（不推荐）' }, `拉 ${formatNumber(feedback.negative)}`))
   }
   if (feedback.checkins > 0) {
-    parts.push(h('span', { class: 'place-stat', title: '打卡（夯 + 拉）' }, `打卡 ${formatNumber(feedback.checkins)}`))
+    parts.push(h('span', { class: 'place-stat', title: '打卡（夯 + 拉 + 网站去过打卡）' }, `打卡 ${formatNumber(feedback.checkins)}`))
   }
   return parts.length
     ? h('span', { class: 'place-stats', title: scoped ? '整店合计：所有推荐与网站评价相加' : null },
