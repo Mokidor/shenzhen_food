@@ -1,8 +1,10 @@
 import { getMapCityCode, getMapQuery, hasExplicitMapLink } from '../../frontend/src/lib/map.js'
+import { sha256Hex } from './crypto.mjs'
 
 const MOBILE_USER_AGENT = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/124 Mobile Safari/537.36'
 const DEFAULT_TTL_SECONDS = 30 * 24 * 60 * 60
 const DEFAULT_MAX_MEMORY_ENTRIES = 500
+const DEFAULT_R2_PREFIX = 'map-cache/'
 
 function decodeHtml(value) {
   return String(value)
@@ -96,12 +98,14 @@ export function parseBaiduMobileSearch(html) {
 
 /**
  * Best-effort resolver for a shop's first Baidu search result.
- * Stores only resolved plain data objects in a bounded TTL memory cache
- * (never caching in-flight Promises across requests).
+ * Stores ONLY resolved plain data objects in a bounded TTL memory cache (never
+ * sharing in-flight fetch() Promises across requests in Workers).
  */
 export function createBaiduMapResolver({
   fetchImpl = globalThis.fetch,
   cache = new Map(),
+  r2 = null,
+  cachePrefix = DEFAULT_R2_PREFIX,
   ttlSeconds = DEFAULT_TTL_SECONDS,
   maxCacheEntries = DEFAULT_MAX_MEMORY_ENTRIES,
   timeoutMs = 5000,
@@ -133,7 +137,52 @@ export function createBaiduMapResolver({
     cache.set(key, { place, expiresAt })
   }
 
-  return async function resolve(item) {
+  async function r2ObjectKey(key) {
+    return `${cachePrefix}${await sha256Hex(key)}.json`
+  }
+
+  async function getFromR2(key) {
+    if (!r2 || typeof r2.get !== 'function') return null
+    try {
+      const obj = await r2.get(await r2ObjectKey(key))
+      if (!obj) return null
+      const parsed = await obj.json()
+      const expiresAt = Date.parse(parsed?.expiresAt ?? '')
+      if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return null
+      if (!isValidPlace(parsed?.place)) return null
+      putInMemory(key, parsed.place, expiresAt)
+      return parsed.place
+    } catch {
+      return null
+    }
+  }
+
+  function persistToR2(key, place, expiresAt, waitUntil) {
+    if (!r2 || typeof r2.put !== 'function') return null
+    const task = (async () => {
+      const objectKey = await r2ObjectKey(key)
+      const body = JSON.stringify({
+        version: 1,
+        key,
+        resolvedAt: new Date().toISOString(),
+        expiresAt: new Date(expiresAt).toISOString(),
+        place,
+      })
+      await r2.put(objectKey, body, {
+        httpMetadata: { contentType: 'application/json; charset=utf-8' },
+      })
+    })().catch(() => {
+      // Cache persistence is best-effort; never fail redirects on R2 errors.
+    })
+
+    if (typeof waitUntil === 'function') {
+      waitUntil(task)
+      return null
+    }
+    return task
+  }
+
+  return async function resolve(item, options = {}) {
     if (!item || hasExplicitMapLink(item)) return null
     const query = getMapQuery(item)
     if (!query) return null
@@ -142,6 +191,9 @@ export function createBaiduMapResolver({
 
     const memoryHit = getFromMemory(key)
     if (memoryHit) return memoryHit
+
+    const r2Hit = await getFromR2(key)
+    if (r2Hit) return r2Hit
 
     let result = null
     try {
@@ -162,7 +214,10 @@ export function createBaiduMapResolver({
     }
 
     if (!isValidPlace(result)) return null
-    putInMemory(key, result, Date.now() + ttlMs)
+    const expiresAt = Date.now() + ttlMs
+    putInMemory(key, result, expiresAt)
+    const pendingWrite = persistToR2(key, result, expiresAt, options?.waitUntil)
+    if (pendingWrite) await pendingWrite
     return result
   }
 }

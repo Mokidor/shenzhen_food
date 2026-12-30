@@ -9,7 +9,8 @@
     "fetch:sheet": "node database/scripts/fetch-sheet.mjs",
     "dev": "node backend/src/server.mjs",
     "start": "node backend/src/server.mjs",
-    "test": "node --test database/test/import.test.mjs database/test/v2.test.mjs database/test/backup.test.mjs database/test/import-source.test.mjs database/test/source-reviews.test.mjs backend/test/api.test.mjs backend/test/community.test.mjs frontend/test/helpers.test.mjs frontend/test/performance.test.mjs",
+    "test": "node --test database/test/import.test.mjs database/test/v2.test.mjs database/test/backup.test.mjs database/test/import-source.test.mjs database/test/source-reviews.test.mjs database/test/d1.test.mjs backend/test/api.test.mjs backend/test/community.test.mjs backend/test/cloudflare.test.mjs frontend/test/helpers.test.mjs frontend/test/performance.test.mjs",
+    "test:cf": "node --test database/test/d1.test.mjs backend/test/cloudflare.test.mjs",
     "build:legacy": "node database/scripts/build-db.mjs",
     "create:user": "node database/scripts/create-user.mjs",
     "backup:db": "node database/scripts/backup-db.mjs",
@@ -18,7 +19,10 @@
     "migrate:reviews": "node database/scripts/migrate-reviews.mjs",
     "migrate:wechat": "node database/scripts/migrate-wechat.mjs",
     "migrate:source-reviews": "node database/scripts/migrate-source-reviews.mjs",
-    "approve:commenters": "node database/scripts/approve-source-commenters.mjs"
+    "approve:commenters": "node database/scripts/approve-source-commenters.mjs",
+    "d1:export": "node database/scripts/export-d1.mjs",
+    "d1:create-user": "node database/scripts/d1-create-user.mjs",
+    "d1:backup": "node database/scripts/d1-backup.mjs"
   },
   "engines": {
     "node": ">=22.13"

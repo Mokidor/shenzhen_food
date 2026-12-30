@@ -1,18 +1,21 @@
 # frontend/
 
-不需要构建或安装依赖；`backend/src/server.mjs` 直接提供这些静态文件。调试时先运行后端，再访问 `http://127.0.0.1:43118`。
+不需要构建或安装依赖；本地由 `backend/src/server.mjs` 提供，线上也可直接通过 Cloudflare Workers Static Assets 或 Cloudflare Pages 提供静态资源。调试时先运行后端，再访问 `http://127.0.0.1:43118`。
 
 ```text
 index.html                    壳 + 首屏主题初始化 + 样式/模块入口
+_headers                      Cloudflare Pages / Workers Static Assets 安全响应头与 CSP
+.assetsignore                 Workers Static Assets 上传忽略列表（排除 test/、README、Pages 子目录 404）
+src/404.html, assets/404.html Cloudflare Pages 静态子目录 404，保留根 SPA 回退同时让缺失资源返回 404
 src/main.js                   构建 header/main/底栏/footer，挂路由
-src/router.js                 History API、链接拦截、404、按路由加载页面、滚动/焦点
+src/router.js                 History API、链接拦截（放行 /api 与 /go）、404、按路由加载页面、滚动/焦点
 src/api.js                    /api/* 请求
 src/components/               搜索联想、分段、视图切换、分页、卡片、骨架/空态、数字滚动、抽选弹层、壳
-src/pages/                    home / explore / place / warnings / tips / dashboard / about / workspace
+src/pages/                    home / explore / place / warnings / tips / dashboard / about / workspace / notFound
 src/lib/                      dom、图标、格式化、反馈汇总、分页窗口、高亮、explore URL 状态、主题、toast
 src/styles/                   tokens / base / layout / components / pages / workspace / mobile
 assets/favicon.svg
-test/helpers.test.mjs         纯函数测试
+test/helpers.test.mjs         纯函数与静态配置测试
 test/performance.test.mjs     首屏 JS 依赖预算测试
 ```
 
