@@ -241,7 +241,7 @@ export function render(container, ctx) {
       h('span', { class: 'results-page-indicator' }, `第 ${result.page} / ${result.totalPages} 页`),
     )
     const grid = h('div', { class: `place-grid${effectiveView() === 'list' ? ' is-list' : ''}` },
-      ...result.items.map((item) => placeCard(item)),
+      ...result.items.map((item) => placeCard(item, { query: state.q })),
     )
     const pager = createPager({
       page: result.page,
@@ -303,6 +303,7 @@ export function render(container, ctx) {
       lastResult = result
       hasRendered = true
       renderResults(result)
+      ctx.markReady?.()
       if (scroll) scrollToResults()
     } catch (error) {
       if (isAbortError(error) || controller.signal.aborted || seq !== requestSeq) return
@@ -314,6 +315,7 @@ export function render(container, ctx) {
         description: error?.message || '请稍后再试。',
         onRetry: () => fetchItems({ initial: !hasRendered }),
       }))
+      ctx.markReady?.()
     }
   }
 
@@ -341,6 +343,7 @@ export function render(container, ctx) {
         description: error?.message || '请稍后再试。',
         onRetry: () => init(),
       }))
+      ctx.markReady?.()
     }
   }
 

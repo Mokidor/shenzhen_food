@@ -3,9 +3,11 @@
  *
  * Source-derived rows are upserted by their stable ids; source rows that
  * disappear are hidden, never deleted. Community tables (users, invites,
- * sessions, submissions, votes, moderation_log) and user-origin content are
- * not touched. A shadow source-only build is created first and merged in a
- * single transaction.
+ * sessions, submissions, recommendation_votes, legacy_shop_votes, shop_reviews,
+ * source_commenter_accounts, auth_identities, oauth_states, moderation_log)
+ * and user-origin content are not touched. source_reviews is rebuilt from the
+ * approved source-commenter mapping after each source merge. A shadow
+ * source-only build is created first and merged in a single transaction.
  */
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -15,6 +17,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 import { buildV2Database } from './build-v2.mjs'
 import { backupDatabase } from './backup-db.mjs'
+import { extractSourceFollowups } from './source-reviews.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const DEFAULT_SOURCE = resolve(HERE, '../source/sheet-data.json')
@@ -63,7 +66,7 @@ function recommendationSearchText(row) {
   ].filter(Boolean).join(' | '))
 }
 
-function syncSource(runtime, shadow) {
+function syncSource(runtime, shadow, { sourcePath } = {}) {
   runtime.exec('BEGIN IMMEDIATE')
   try {
     // Reference content is a pure projection of the source snapshot.
@@ -139,6 +142,10 @@ function syncSource(runtime, shadow) {
         stats.recommendations.hidden += 1
       }
     }
+
+    // Re-apply approved follow-up extraction after the source text was reset.
+    const extraction = extractSourceFollowups(runtime, { sourcePath })
+    stats.sourceReviews = { extracted: extraction.reviews }
 
     // Source reports: same upsert-and-hide lifecycle.
     const shadowReports = shadow.prepare('SELECT * FROM reports').all()
@@ -228,7 +235,7 @@ export function importSourceDatabase(options = {}) {
     runtime.exec('PRAGMA busy_timeout = 10000')
     runtime.exec('PRAGMA journal_mode = WAL')
     runtime.exec('PRAGMA foreign_keys = ON')
-    const stats = syncSource(runtime, shadow)
+    const stats = syncSource(runtime, shadow, { sourcePath })
     return { ...stats, backup: backup?.path ?? null }
   } finally {
     try { runtime?.close() } catch { /* ignore */ }
@@ -252,5 +259,6 @@ if (invokedDirectly) {
   console.log(`  店铺：新增 ${result.shops.inserted} / 更新 ${result.shops.updated}`)
   console.log(`  推荐：新增 ${result.recommendations.inserted} / 更新 ${result.recommendations.updated} / 隐藏 ${result.recommendations.hidden}`)
   console.log(`  避雷：新增 ${result.reports.inserted} / 更新 ${result.reports.updated} / 隐藏 ${result.reports.hidden}`)
+  console.log(`  原表追评：提取 ${result.sourceReviews?.extracted ?? 0} 条`)
   if (result.backup) console.log(`  导入前备份：${result.backup}`)
 }

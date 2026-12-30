@@ -25,6 +25,11 @@ services:
       SZMS_BACKUP_DIR: /app/database/backups
       SZMS_BACKUP_INTERVAL_HOURS: "24"
       SZMS_BACKUP_KEEP_DAYS: "30"
+      SZMS_PUBLIC_ORIGIN: "${SZMS_PUBLIC_ORIGIN:-https://szms.agentloom.cn}"
+      SZMS_WECHAT_SERVICE_APP_ID: "${SZMS_WECHAT_SERVICE_APP_ID:-}"
+      SZMS_WECHAT_SERVICE_APP_SECRET: "${SZMS_WECHAT_SERVICE_APP_SECRET:-}"
+      SZMS_WECHAT_WEBSITE_APP_ID: "${SZMS_WECHAT_WEBSITE_APP_ID:-}"
+      SZMS_WECHAT_WEBSITE_APP_SECRET: "${SZMS_WECHAT_WEBSITE_APP_SECRET:-}"
     volumes:
       - ./:/app:ro
       - ./database/data:/app/database/data

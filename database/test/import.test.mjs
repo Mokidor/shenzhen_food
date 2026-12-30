@@ -133,6 +133,9 @@ test('imports tips, source tabs, districts and the curator notes', () => {
     const tip = db.prepare("SELECT * FROM tips WHERE name = '闲鱼'").get()
     assert.match(tip.description, /7~9折/)
     assert.equal(tip.method, 'APP')
+    const corrected = db.prepare('SELECT name, raw FROM tips WHERE source_row = 5').get()
+    assert.equal(corrected.name, '美团外卖宝藏券')
+    assert.match(corrected.raw, /"x"/)
 
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM source_tabs').get().n, 20)
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM source_tabs WHERE name = '深汕合作区'").get().n, 1)

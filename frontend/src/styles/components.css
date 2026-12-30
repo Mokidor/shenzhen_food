@@ -675,6 +675,102 @@
   color: var(--ui-danger);
 }
 
+.place-stats-scope {
+  color: var(--ui-text-faint);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+/* Multi-recommendation cards: show each dish instead of only the first row */
+.place-recs {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.place-rec {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding: 5px 7px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--cat, var(--ui-brand)) 5%, transparent);
+}
+
+.place-rec.is-match {
+  background: color-mix(in srgb, var(--ui-brand) 11%, transparent);
+  box-shadow: inset 2px 0 0 var(--ui-brand);
+  padding-left: 9px;
+}
+
+.place-rec-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 3px 6px;
+  min-width: 0;
+}
+
+.place-rec-name {
+  color: var(--ui-text);
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.place-rec-name b {
+  color: var(--ui-brand);
+  font-weight: 800;
+}
+
+.place-rec-match {
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ui-brand) 13%, transparent);
+  color: var(--ui-brand);
+  font-size: 9.5px;
+  font-weight: 750;
+  line-height: 1.5;
+}
+
+.place-rec-by {
+  color: var(--ui-text-faint);
+  font-size: 10.5px;
+}
+
+.place-rec-stats {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+
+.place-rec-stat {
+  padding: 1px 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.place-rec-stat--good {
+  background: color-mix(in srgb, var(--ui-success) 12%, transparent);
+  color: var(--ui-success);
+}
+
+.place-rec-stat--bad {
+  background: color-mix(in srgb, var(--ui-danger) 12%, transparent);
+  color: var(--ui-danger);
+}
+
 .place-grid.is-list {
   grid-template-columns: 1fr;
   gap: 12px;
@@ -1233,5 +1329,331 @@
   .segmented-option {
     padding: 0 5px;
     font-size: 11.5px;
+  }
+}
+
+/* ---------- 今天吃什么抽选 ---------- */
+.random-picker {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: color-mix(in srgb, var(--ui-bg) 72%, transparent);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.22s ease;
+}
+
+.random-picker.is-open {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.random-dialog {
+  position: relative;
+  width: min(560px, 100%);
+  max-height: calc(100vh - 48px);
+  overflow: auto;
+  padding: 26px;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-l);
+  background: var(--ui-surface);
+  color: var(--ui-text);
+  box-shadow: var(--ui-shadow-3);
+  opacity: 0;
+  transform: translateY(14px) scale(0.94);
+  transition: opacity 0.22s ease, transform 0.26s cubic-bezier(0.2, 0.9, 0.25, 1.06);
+  overscroll-behavior: contain;
+}
+
+.random-picker.is-open .random-dialog {
+  opacity: 1;
+  transform: none;
+}
+
+.rp-handle {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  padding: 8px 0 14px;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.rp-handle-bar {
+  display: block;
+  width: 40px;
+  height: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ui-text) 22%, transparent);
+}
+
+.rp-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.rp-head-copy {
+  min-width: 0;
+}
+
+.rp-eyebrow {
+  margin: 0;
+  color: var(--ui-brand);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+}
+
+.rp-title {
+  margin: 5px 0 6px;
+  font-family: var(--ui-font-display);
+  font-size: clamp(26px, 4vw, 34px);
+  line-height: 1.15;
+}
+
+.rp-lead {
+  margin: 0;
+  color: var(--ui-text-dim);
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.rp-close {
+  flex: 0 0 auto;
+  color: var(--ui-text-dim);
+}
+
+.rp-filters {
+  display: grid;
+  gap: 14px;
+  margin-top: 20px;
+}
+
+.rp-group {
+  display: grid;
+  gap: 8px;
+}
+
+.rp-group[hidden] {
+  display: none;
+}
+
+.rp-label {
+  color: var(--ui-text-faint);
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+}
+
+.rp-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.rp-chip {
+  height: 32px;
+  font-size: 12.5px;
+}
+
+.rp-result {
+  min-height: 86px;
+  margin-top: 18px;
+}
+
+.rp-empty,
+.rp-loading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  padding: 14px 16px;
+  border: 1px dashed var(--ui-line);
+  border-radius: var(--ui-radius-m);
+  background: color-mix(in srgb, var(--ui-text) 2.5%, var(--ui-surface));
+  color: var(--ui-text-dim);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.rp-spinner {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  border: 2px solid color-mix(in srgb, var(--ui-text) 16%, transparent);
+  border-top-color: var(--ui-brand);
+  border-radius: 50%;
+  animation: rp-spin 0.8s linear infinite;
+}
+
+.rp-card {
+  padding: 16px;
+  border: 1px solid color-mix(in srgb, var(--ui-brand) 24%, var(--ui-line));
+  border-radius: var(--ui-radius-m);
+  background:
+    radial-gradient(110% 120% at 100% 0%, color-mix(in srgb, var(--ui-brand) 12%, transparent), transparent 58%),
+    var(--ui-surface);
+  box-shadow: var(--ui-shadow-1);
+  animation: rp-card-in 0.32s cubic-bezier(0.2, 0.8, 0.25, 1);
+}
+
+.rp-card-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.rp-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ui-brand) 13%, transparent);
+  color: var(--ui-brand);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+.rp-tag--soft {
+  background: color-mix(in srgb, var(--ui-text) 6%, transparent);
+  color: var(--ui-text-dim);
+}
+
+.rp-tag--warn {
+  background: color-mix(in srgb, var(--ui-danger) 13%, transparent);
+  color: var(--ui-danger);
+}
+
+.rp-card-name {
+  margin: 10px 0 4px;
+  font-family: var(--ui-font-display);
+  font-size: clamp(22px, 3.5vw, 28px);
+  line-height: 1.2;
+}
+
+.rp-card-dish {
+  margin: 0;
+  color: var(--ui-text);
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.5;
+}
+
+.rp-card-meta {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  margin: 8px 0 0;
+  color: var(--ui-text-dim);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.rp-card-meta .icon {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+.rp-card-snippet {
+  margin: 9px 0 0;
+  color: var(--ui-text-dim);
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+
+.rp-card-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  margin: 10px 0 0;
+  color: var(--ui-text-faint);
+  font-size: 11.5px;
+}
+
+.rp-card-stats span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.rp-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.rp-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  margin-top: 16px;
+}
+
+.rp-draw {
+  min-width: 160px;
+}
+
+.rp-hint {
+  color: var(--ui-text-faint);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+@keyframes rp-spin {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes rp-card-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (max-width: 720px) {
+  .random-picker {
+    align-items: flex-end;
+    padding: 0;
+  }
+
+  .random-dialog {
+    width: 100%;
+    max-height: 88vh;
+    padding: 12px 18px calc(18px + env(safe-area-inset-bottom));
+    border-radius: var(--ui-radius-l) var(--ui-radius-l) 0 0;
+    transform: translateY(100%);
+    transition: opacity 0.22s ease, transform 0.34s cubic-bezier(0.2, 0.8, 0.25, 1);
+  }
+
+  .rp-handle {
+    display: flex;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .random-picker,
+  .random-dialog,
+  .rp-card,
+  .rp-spinner {
+    transition: none !important;
+    animation: none !important;
   }
 }

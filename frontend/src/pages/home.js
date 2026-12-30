@@ -14,7 +14,7 @@ function statPlaceholder(label) {
   )
 }
 
-function heroSection(ctx) {
+function heroSection(ctx, { onPick } = {}) {
   const stats = h('div', { class: 'hero-stats' },
     statPlaceholder('收录店铺'),
     statPlaceholder('覆盖区域'),
@@ -55,6 +55,14 @@ function heroSection(ctx) {
       type: 'button',
       onclick: () => ctx.navigate(`/explore?q=${encodeURIComponent(term)}`),
     }, term)),
+    h('button', {
+      class: 'chip chip--ghost hero-pick-button',
+      type: 'button',
+      'aria-label': '今天吃什么，帮我抽一家',
+      'aria-haspopup': 'dialog',
+      'aria-expanded': 'false',
+      onclick: (event) => onPick?.(event.currentTarget),
+    }, icon('sparkle', 14), '今天吃什么'),
     h('a', { class: 'hero-more', href: '/warnings' }, h('span', {}, '先避个雷'), icon('arrowRight', 14)),
   )
 
@@ -68,18 +76,26 @@ function heroSection(ctx) {
         quickChips,
         stats,
       ),
-      h('div', { class: 'hero-art', 'aria-hidden': 'true' },
-        h('span', { class: 'hero-orbit hero-orbit--one' }),
-        h('span', { class: 'hero-orbit hero-orbit--two' }),
-        h('div', { class: 'hero-disc' },
+      h('div', { class: 'hero-art' },
+        h('span', { class: 'hero-orbit hero-orbit--one', 'aria-hidden': 'true' }),
+        h('span', { class: 'hero-orbit hero-orbit--two', 'aria-hidden': 'true' }),
+        h('button', {
+          class: 'hero-disc',
+          type: 'button',
+          'aria-label': '今天吃什么，按类别和区域帮我抽一家店',
+          'aria-haspopup': 'dialog',
+          'aria-expanded': 'false',
+          onclick: (event) => onPick?.(event.currentTarget),
+        },
           icon('bowl', 128),
           h('span', { class: 'hero-disc-kicker' }, '深圳 · 焚诀'),
           h('span', { class: 'hero-disc-label' }, '群友共创'),
+          h('span', { class: 'hero-disc-action' }, icon('sparkle', 14), '今天吃什么'),
         ),
-        h('span', { class: 'hero-tag hero-tag--a' }, '潮汕牛肉'),
-        h('span', { class: 'hero-tag hero-tag--b' }, '自助放题'),
-        h('span', { class: 'hero-tag hero-tag--c' }, '干饭省钱'),
-        h('span', { class: 'hero-tag hero-tag--d' }, '黑榜避雷'),
+        h('span', { class: 'hero-tag hero-tag--a', 'aria-hidden': 'true' }, '潮汕牛肉'),
+        h('span', { class: 'hero-tag hero-tag--b', 'aria-hidden': 'true' }, '自助放题'),
+        h('span', { class: 'hero-tag hero-tag--c', 'aria-hidden': 'true' }, '干饭省钱'),
+        h('span', { class: 'hero-tag hero-tag--d', 'aria-hidden': 'true' }, '黑榜避雷'),
       ),
     ),
   )
@@ -237,7 +253,18 @@ function fillHeroStats(statsEl, stats, meta) {
 }
 
 export function render(container, ctx) {
-  const { hero, stats: heroStats } = heroSection(ctx)
+  let pickerMeta = null
+  let pickerModulePromise = null
+  const openPicker = async (trigger) => {
+    try {
+      pickerModulePromise ??= import('../components/randomPicker.js')
+      const module = await pickerModulePromise
+      module.openRandomPicker({ trigger, meta: pickerMeta })
+    } catch (error) {
+      console.error('[szms] random picker failed:', error)
+    }
+  }
+  const { hero, stats: heroStats } = heroSection(ctx, { onPick: openPicker })
   const content = h('div', { class: 'home-content container' },
     h('div', { class: 'home-loading' }, skeletonCards({ count: 6 })),
   )
@@ -253,9 +280,11 @@ export function render(container, ctx) {
         api.warnings('', { signal: ctx.signal }),
       ])
       if (ctx.signal.aborted) return
+      pickerMeta = meta
       fillHeroStats(heroStats, stats, meta)
       setChildren(content, ...renderHomeContent({ meta, stats, tips, warnings }))
       ctx.setTitle('深圳焚诀 · 深圳本地美食检索')
+      ctx.markReady?.()
     } catch (error) {
       if (ctx.signal.aborted) return
       setChildren(content, errorState({
@@ -263,6 +292,7 @@ export function render(container, ctx) {
         description: error?.message || '请稍后重试。',
         onRetry: () => { load() },
       }))
+      ctx.markReady?.()
     }
   }
 

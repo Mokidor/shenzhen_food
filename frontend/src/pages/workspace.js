@@ -1,9 +1,11 @@
 import { api } from '../api.js'
-import { h, isAbortError, setChildren } from '../lib/dom.js'
+import { h, isAbortError, prefersReducedMotion, setChildren } from '../lib/dom.js'
 import { icon } from '../lib/icons.js'
 import { CATEGORY_META, categoryMeta, formatDateTime } from '../lib/format.js'
 import { errorState, skeletonBlock } from '../components/states.js'
+import { createPager } from '../components/pager.js'
 import { getUser, loginWithInvite, logout, refreshSession, roleLabel } from '../session.js'
+import { isWechatBrowser, pickWechatChannel, wechatChannelHint } from '../lib/auth.js'
 
 const CATEGORY_KEYS = Object.keys(CATEGORY_META)
 const KIND_LABELS = {
@@ -11,6 +13,31 @@ const KIND_LABELS = {
   recommendation: '补充推荐',
   report: '避雷报告',
 }
+const ROLE_OPTIONS = [['member', '成员'], ['reviewer', '审核员'], ['admin', '管理员']]
+const USER_PAGE_SIZE = 10
+const WECHAT_BOUND_LABELS = {
+  service_account: '微信内',
+  website_app: '网站扫码',
+}
+const WECHAT_ERROR_MESSAGES = {
+  state_invalid: '微信登录状态已失效，请重新发起登录。',
+  wechat_not_configured: '微信登录暂未配置。',
+  access_denied: '微信授权未完成，请重试。',
+  wechat_exchange_failed: '微信授权校验失败，请稍后再试。',
+  invalid_invite: '邀请码无效或已失效。',
+  account_inactive: '账号已停用，请联系管理员。',
+  wechat_identity_conflict: '该微信关联了多个账号或已绑定其他身份，请联系管理员。',
+  wechat_already_bound: '该账号已绑定微信，请直接用微信登录，或先登录后绑定。',
+  wechat_account_in_use: '这个微信已绑定其他账号。',
+  wechat_unionid_in_use: '这个微信已关联其他账号。',
+  bind_session_mismatch: '登录状态发生变化，请重新登录后再绑定。',
+  wechat_failed: '微信登录失败，请重试。',
+}
+
+function wechatErrorMessage(code) {
+  return WECHAT_ERROR_MESSAGES[code] || '微信登录未完成，请重试。'
+}
+
 const STATUS_LABELS = {
   pending: '待审核',
   approved: '已通过',
@@ -126,10 +153,9 @@ function statusLabel(status) {
   return STATUS_LABELS[status] || status || '未知'
 }
 
-function submissionCard(submission, { viewer, allowReview = false }) {
+function submissionCard(submission, { allowReview = false } = {}) {
   const isPending = submission.status === 'pending'
-  const canAct = viewer.role === 'admin' || submission.submitterId !== viewer.id
-  const reviewForm = allowReview && isPending && canAct
+  const reviewForm = allowReview && isPending
     ? (() => {
         const note = textInput('reviewNote', { placeholder: '审核备注（可选）', maxlength: 500 })
         const errorBox = h('p', { class: 'ws-error', role: 'alert' })
@@ -162,10 +188,6 @@ function submissionCard(submission, { viewer, allowReview = false }) {
       })()
     : null
 
-  const selfNote = allowReview && isPending && !canAct
-    ? h('p', { class: 'ws-hint' }, '审核员不能审核自己的投稿，请让其他审核员或管理员处理。')
-    : null
-
   const decision = submission.reviewerName
     ? h('p', { class: 'ws-hint' }, `审核：${submission.reviewerName} · ${formatDateTime(submission.reviewedAt)}${submission.decisionNote ? ` · ${submission.decisionNote}` : ''}`)
     : null
@@ -179,38 +201,84 @@ function submissionCard(submission, { viewer, allowReview = false }) {
       h('span', { class: 'ws-hint' }, `${submission.submitterName || '未知用户'} · ${formatDateTime(submission.createdAt)}`),
     ),
     describePayload(submission),
-    selfNote,
     decision,
     reviewForm,
   )
 }
 
-function loginCard() {
+function loginCard(providers = { wechat: {} }, authError = '') {
   const errorBox = h('p', { class: 'ws-error', role: 'alert' })
-  const button = h('button', { class: 'btn btn-primary', type: 'submit' }, icon('users', 16), '登录')
+  if (authError) errorBox.textContent = wechatErrorMessage(authError)
+  const codeInput = textInput('code', {
+    autocomplete: 'off',
+    spellcheck: false,
+    placeholder: '邀请码',
+  })
+  const wechatConfig = providers?.wechat ?? {}
+  const channel = pickWechatChannel(providers, navigator.userAgent)
+  const inWechat = isWechatBrowser(navigator.userAgent)
+  const serviceOnlyHint = !channel && wechatConfig.service_account && !wechatConfig.website_app && !inWechat
+    ? '微信登录需要在微信客户端内打开本页；也可以先用邀请码登录。'
+    : ''
+  const inviteButton = h('button', {
+    class: channel ? 'btn btn-soft' : 'btn btn-primary',
+    type: 'submit',
+  }, icon('users', 16), '用邀请码登录')
+  const wechatButton = channel
+    ? h('button', { class: 'btn btn-primary', type: 'button' }, icon('link', 16), '微信登录')
+    : null
   const form = h('form', { class: 'ws-form ws-form--single' },
-    field('邀请码', textInput('code', { required: true, autocomplete: 'off', spellcheck: false, placeholder: 'szms-…' }),
-      '一人一码，由管理员生成；邀请码失效后请联系管理员。', true),
-    h('div', { class: 'ws-actions' }, button),
+    field('邀请码', codeInput, '直接登录时填写；用微信登录时也填这里，可绑定对应角色。', true),
+    channel ? h('p', { class: 'ws-hint' }, `微信登录：${wechatChannelHint(channel)}。`) : null,
+    serviceOnlyHint ? h('p', { class: 'ws-hint' }, serviceOnlyHint) : null,
+    h('div', { class: 'ws-actions' }, wechatButton, inviteButton),
     errorBox,
   )
   let busy = false
+  const buttons = () => [wechatButton, inviteButton].filter(Boolean)
+
+  async function setBusy(next) {
+    busy = next
+    for (const item of buttons()) item.disabled = next
+  }
+
   form.addEventListener('submit', async (event) => {
     event.preventDefault()
     if (busy) return
-    busy = true
+    const code = codeInput.value.trim()
+    if (!code) {
+      errorBox.textContent = '请输入邀请码。'
+      codeInput.focus()
+      return
+    }
     errorBox.textContent = ''
-    button.disabled = true
+    await setBusy(true)
     try {
-      await loginWithInvite(new FormData(form).get('code'))
+      await loginWithInvite(code)
       window.location.assign('/workspace')
     } catch (error) {
       errorBox.textContent = error?.message || '登录失败，请检查邀请码。'
-      button.disabled = false
-      busy = false
+      await setBusy(false)
     }
   })
-  return actionCard('用邀请码登录', '浏览不需要登录；投稿、审核和管理账号需要登录。', [form])
+
+  wechatButton?.addEventListener('click', async () => {
+    if (busy) return
+    errorBox.textContent = ''
+    await setBusy(true)
+    try {
+      const result = await api.startWechat({
+        channel,
+        inviteCode: codeInput.value.trim(),
+      })
+      window.location.assign(result.url)
+    } catch (error) {
+      errorBox.textContent = error?.message || '微信登录发起失败，请稍后再试。'
+      await setBusy(false)
+    }
+  })
+
+  return actionCard('登录', '浏览不需要登录；投稿、审核和管理账号需要登录。', [form])
 }
 
 function bindForm({ form, button, errorBox, successBox, payload, request }) {
@@ -387,12 +455,12 @@ function contributeSection(meta, options) {
   ])
 }
 
-function reviewSection(user, submissions) {
+function reviewSection(submissions) {
   const pending = submissions.filter((submission) => submission.status === 'pending')
   const items = pending.length
-    ? pending.map((submission) => submissionCard(submission, { viewer: user, allowReview: true }))
+    ? pending.map((submission) => submissionCard(submission, { allowReview: true }))
     : [h('p', { class: 'ws-hint' }, '目前没有待审核的投稿。')]
-  return actionCard(`待审核（${pending.length}）`, '审核员不能审核自己的投稿；管理员可以审核自己的投稿。', [
+  return actionCard(`待审核（${pending.length}）`, '审核通过后会进入公开页面；审核动作会写入审计日志。', [
     h('div', { class: 'ws-list' }, ...items),
   ])
 }
@@ -400,40 +468,185 @@ function reviewSection(user, submissions) {
 function mySubmissionsSection(user, submissions) {
   const mine = submissions.filter((submission) => submission.submitterId === user.id)
   const items = mine.length
-    ? mine.map((submission) => submissionCard(submission, { viewer: user, allowReview: false }))
+    ? mine.map((submission) => submissionCard(submission))
     : [h('p', { class: 'ws-hint' }, user.role === 'member' ? '你还没有投稿。' : '你还没有投稿。')]
   return actionCard(`我的投稿（${mine.length}）`, '', [h('div', { class: 'ws-list' }, ...items)])
 }
 
-function userList(users) {
+function userList(users, { onRoleChange = null, onResetCode = null, onError = null } = {}) {
   if (!users.length) return h('p', { class: 'ws-hint' }, '还没有用户。')
   return h('ul', { class: 'ws-user-list' },
-    ...users.map((user) => h('li', { class: 'ws-user' },
-      h('div', { class: 'ws-user-main' },
-        h('strong', {}, user.displayName),
-        h('span', { class: `ws-role ws-role--${user.role}` }, roleLabel(user.role)),
-      ),
-      h('span', { class: 'ws-hint' },
-        user.invite
-          ? `${user.invite.label || '邀请码'} · ${user.invite.active ? '有效' : '已失效'}${user.invite.lastUsedAt ? ` · 最近使用 ${formatDateTime(user.invite.lastUsedAt)}` : ''}`
-          : '没有有效邀请码',
-      ),
-    )),
+    ...users.map((user) => {
+      const controlNodes = []
+      if (onRoleChange) {
+        const roleSelect = selectInput('role', { 'aria-label': `设置 ${user.displayName} 的角色` }, ROLE_OPTIONS)
+        roleSelect.value = user.role
+        const saveRole = h('button', { class: 'btn btn-soft', type: 'button' }, '保存角色')
+        let rowBusy = false
+        saveRole.addEventListener('click', async () => {
+          if (rowBusy) return
+          rowBusy = true
+          saveRole.disabled = true
+          try {
+            await onRoleChange(user.id, roleSelect.value)
+          } catch (error) {
+            onError?.(error)
+            saveRole.disabled = false
+            rowBusy = false
+          }
+        })
+        controlNodes.push(roleSelect, saveRole)
+      }
+      if (onResetCode) {
+        const hasActiveCode = Boolean(user.invite?.active)
+        const actionLabel = hasActiveCode ? '重置登录码' : '生成登录码'
+        const resetButton = h('button', {
+          class: 'btn btn-soft',
+          type: 'button',
+          'aria-label': `${actionLabel}：${user.displayName}`,
+        }, icon('clock', 15), actionLabel)
+        let resetBusy = false
+        resetButton.addEventListener('click', async () => {
+          if (resetBusy) return
+          if (hasActiveCode && !window.confirm('重置后原来的登录码会立即失效，确定继续吗？')) return
+          resetBusy = true
+          resetButton.disabled = true
+          try {
+            await onResetCode(user)
+            // Success re-renders the list; if it did not, keep this code issued
+            // and the button disabled until the page is refreshed.
+          } catch (error) {
+            onError?.(error)
+            if (resetButton.isConnected) {
+              resetButton.disabled = false
+              resetBusy = false
+            }
+          }
+        })
+        controlNodes.push(resetButton)
+      }
+      const controls = controlNodes.length
+        ? h('div', { class: 'ws-user-controls' }, ...controlNodes)
+        : null
+      return h('li', { class: 'ws-user' },
+        h('div', { class: 'ws-user-main' },
+          h('strong', {}, user.displayName),
+          h('span', { class: `ws-role ws-role--${user.role}` }, roleLabel(user.role)),
+        ),
+        h('span', { class: 'ws-hint' },
+          user.invite
+            ? `${user.invite.label || '登录码'} · ${user.invite.active ? '有效' : '已失效'}${user.invite.lastUsedAt ? ` · 最近使用 ${formatDateTime(user.invite.lastUsedAt)}` : ''}`
+            : '没有备用登录码',
+        ),
+        controls,
+      )
+    }),
   )
 }
 
-function adminUsersSection(users) {
+function adminUsersSection(users, viewerId = null) {
   const result = h('div', { class: 'ws-code-result', 'aria-live': 'polite' })
-  const userListBox = h('div', { class: 'ws-user-list-box' }, userList(users))
+  const listError = h('p', { class: 'ws-error', role: 'alert' })
+  const userListBox = h('div', { class: 'ws-user-list-box' })
   const errorBox = h('p', { class: 'ws-error', role: 'alert' })
+  let currentUsers = users
+  let currentPage = 1
   const button = h('button', { class: 'btn btn-primary', type: 'submit' }, icon('users', 16), '生成用户与邀请码')
   const form = h('form', { class: 'ws-form' },
     field('显示名称', textInput('displayName', { required: true, maxlength: 80, placeholder: '例如：群友小王' })),
-    field('角色', selectInput('role', {}, [['member', '成员'], ['reviewer', '审核员'], ['admin', '管理员']])),
+    field('角色', selectInput('role', {}, ROLE_OPTIONS)),
     field('邀请码备注（可选）', textInput('label', { maxlength: 200, placeholder: '例如：2026 秋季审核员' })),
     h('div', { class: 'ws-actions' }, button),
     errorBox,
   )
+
+  function showCodePanel(title, code, hint) {
+    const copyButton = h('button', {
+      class: 'btn btn-soft',
+      type: 'button',
+      onclick: async () => {
+        try {
+          await navigator.clipboard.writeText(code)
+          copyButton.textContent = '已复制'
+        } catch {
+          copyButton.textContent = '请手动选中复制'
+        }
+      },
+    }, icon('copy', 16), '复制登录码')
+    result.replaceChildren(
+      h('div', { class: 'ws-code-panel' },
+        h('p', { class: 'ws-code-title' }, title),
+        h('code', { class: 'ws-code', tabindex: '0' }, code),
+        h('div', { class: 'ws-actions' }, copyButton),
+        h('p', { class: 'ws-hint' }, hint),
+      ),
+    )
+  }
+
+  async function changeRole(userId, role) {
+    listError.textContent = ''
+    await api.adminUpdateUserRole(userId, role)
+    if (userId === viewerId) {
+      window.location.reload()
+      return
+    }
+    const next = await api.adminUsers()
+    renderUserList(next.users)
+  }
+
+  async function resetUserLoginCode(targetUser) {
+    listError.textContent = ''
+    const generated = await api.adminResetLoginCode(targetUser.id)
+    showCodePanel(
+      `${targetUser.displayName} · 登录码`,
+      generated.inviteCode,
+      '旧登录码已失效；新码只显示这一次，请现在保存并交给对方。',
+    )
+    try {
+      const next = await api.adminUsers()
+      renderUserList(next.users)
+    } catch {
+      listError.textContent = '登录码已重置，但用户列表刷新失败；请刷新页面查看最新状态。'
+    }
+  }
+
+  function renderUserList(nextUsers, { scrollToList = false } = {}) {
+    currentUsers = nextUsers
+    const totalPages = Math.max(1, Math.ceil(currentUsers.length / USER_PAGE_SIZE))
+    currentPage = Math.min(Math.max(1, currentPage), totalPages)
+    const start = (currentPage - 1) * USER_PAGE_SIZE
+    const pageUsers = currentUsers.slice(start, start + USER_PAGE_SIZE)
+    const pager = createPager({
+      page: currentPage,
+      totalPages,
+      onChange: (page) => {
+        currentPage = page
+        renderUserList(currentUsers, { scrollToList: true })
+      },
+    })
+    const summary = currentUsers.length
+      ? h('p', { class: 'ws-hint ws-user-summary' }, `共 ${currentUsers.length} 位成员 · 第 ${currentPage} / ${totalPages} 页`)
+      : null
+    setChildren(
+      userListBox,
+      summary,
+      userList(pageUsers, {
+        onRoleChange: changeRole,
+        onResetCode: resetUserLoginCode,
+        onError: (error) => { listError.textContent = error?.message || '操作失败，请稍后再试。' },
+      }),
+      pager ? h('div', { class: 'ws-user-pager' }, pager) : null,
+    )
+    if (scrollToList) {
+      userListBox.scrollIntoView({
+        block: 'start',
+        behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+      })
+      userListBox.querySelector('.pager .pg[aria-current="page"]')?.focus({ preventScroll: true })
+    }
+  }
+
+  renderUserList(users)
 
   let busy = false
   form.addEventListener('submit', async (event) => {
@@ -449,30 +662,15 @@ function adminUsersSection(users) {
         role: data.get('role'),
         label: data.get('label') || '',
       })
-      const copyButton = h('button', {
-        class: 'btn btn-soft',
-        type: 'button',
-        onclick: async () => {
-          try {
-            await navigator.clipboard.writeText(created.inviteCode)
-            copyButton.textContent = '已复制'
-          } catch {
-            copyButton.textContent = '请手动选中复制'
-          }
-        },
-      }, icon('copy', 16), '复制邀请码')
-      result.replaceChildren(
-        h('div', { class: 'ws-code-panel' },
-          h('p', { class: 'ws-code-title' }, `${created.user.displayName} · ${roleLabel(created.user.role)}`),
-          h('code', { class: 'ws-code', tabindex: '0' }, created.inviteCode),
-          h('div', { class: 'ws-actions' }, copyButton),
-          h('p', { class: 'ws-hint' }, '邀请码明文只显示这一次；刷新页面后不能再次查看。请现在保存并交给对方。'),
-        ),
+      showCodePanel(
+        `${created.user.displayName} · ${roleLabel(created.user.role)}`,
+        created.inviteCode,
+        '登录码明文只显示这一次；刷新页面后不能再次查看。请现在保存并交给对方。',
       )
       form.reset()
       try {
         const next = await api.adminUsers()
-        setChildren(userListBox, userList(next.users))
+        renderUserList(next.users)
       } catch {
         // The code has already been issued; the list can refresh on the next page load.
       }
@@ -485,16 +683,18 @@ function adminUsersSection(users) {
     }
   })
 
-  return actionCard('用户与邀请码', '每个人一条邀请码；管理员创建后，邀请码明文只显示一次。', [
+  return actionCard('用户与登录码', '管理员可以创建角色账号、修改已有用户的角色，也可以为用户生成或重置登录码；至少保留一名管理员。', [
     form,
     result,
     h('h3', { class: 'ws-subheading' }, '已有用户'),
     userListBox,
+    listError,
   ])
 }
 
-function accountCard(user) {
+function accountCard(user, providers = { wechat: {} }, authError = '') {
   const errorBox = h('p', { class: 'ws-error', role: 'alert' })
+  if (authError) errorBox.textContent = wechatErrorMessage(authError)
   const button = h('button', { class: 'btn btn-soft', type: 'button' }, icon('arrowLeft', 16), '退出登录')
   let busy = false
   button.addEventListener('click', async () => {
@@ -511,6 +711,104 @@ function accountCard(user) {
       busy = false
     }
   })
+
+  const wechatConfig = providers?.wechat ?? {}
+  const configured = Boolean(wechatConfig.service_account || wechatConfig.website_app)
+  const boundChannels = user.wechatChannels ?? []
+  const channel = pickWechatChannel(providers, navigator.userAgent)
+  const inWechat = isWechatBrowser(navigator.userAgent)
+  const boundText = boundChannels.length
+    ? boundChannels.map((item) => WECHAT_BOUND_LABELS[item] || item).join('、')
+    : ''
+
+  let wechatSection = null
+  if (configured) {
+    const parts = [h('h3', { class: 'ws-subheading' }, '微信登录')]
+    if (boundText) parts.push(h('p', { class: 'ws-hint' }, `已绑定：${boundText}`))
+    if (channel) {
+      if (boundChannels.includes(channel)) {
+        parts.push(h('p', { class: 'ws-hint' }, `当前环境可用的微信登录已绑定（${wechatChannelHint(channel)}）。`))
+      } else {
+        const bindButton = h('button', { class: 'btn btn-soft', type: 'button' }, icon('link', 16), '绑定微信')
+        let bindBusy = false
+        bindButton.addEventListener('click', async () => {
+          if (bindBusy) return
+          bindBusy = true
+          bindButton.disabled = true
+          errorBox.textContent = ''
+          try {
+            const result = await api.startWechat({ channel, mode: 'bind' })
+            window.location.assign(result.url)
+          } catch (error) {
+            errorBox.textContent = error?.message || '发起绑定失败，请稍后再试。'
+            bindButton.disabled = false
+            bindBusy = false
+          }
+        })
+        parts.push(
+          h('p', { class: 'ws-hint' }, `当前环境可使用：${wechatChannelHint(channel)}。`),
+          h('div', { class: 'ws-actions' }, bindButton),
+        )
+      }
+    } else if (wechatConfig.service_account) {
+      parts.push(h('p', { class: 'ws-hint' }, '微信登录需要在微信客户端内打开本页。'))
+    }
+    wechatSection = h('div', { class: 'ws-account-section' }, ...parts)
+  }
+
+  let hasLoginCode = Boolean(user.hasLoginCode)
+  const codeStatus = h('p', { class: 'ws-hint' },
+    hasLoginCode
+      ? '已启用备用登录码；如果忘记，可以在这里重置，旧码会立即失效。'
+      : '未生成备用登录码。需要时再生成，生成后只显示一次。')
+  const codeButton = h('button', { class: 'btn btn-soft', type: 'button' }, icon('clock', 16), hasLoginCode ? '重置备用登录码' : '生成备用登录码')
+  const codeResult = h('div', { class: 'ws-code-result', 'aria-live': 'polite' })
+  let codeBusy = false
+  codeButton.addEventListener('click', async () => {
+    if (codeBusy) return
+    if (hasLoginCode && !window.confirm('重置后原来的备用登录码会立即失效，确定继续吗？')) return
+    codeBusy = true
+    codeButton.disabled = true
+    errorBox.textContent = ''
+    try {
+      const generated = await api.generateLoginCode()
+      hasLoginCode = true
+      codeStatus.textContent = '已启用备用登录码；如果忘记，可以在这里重置，旧码会立即失效。'
+      codeButton.replaceChildren(icon('clock', 16), '重置备用登录码')
+      const copyButton = h('button', {
+        class: 'btn btn-soft',
+        type: 'button',
+        onclick: async () => {
+          try {
+            await navigator.clipboard.writeText(generated.inviteCode)
+            copyButton.textContent = '已复制'
+          } catch {
+            copyButton.textContent = '请手动选中复制'
+          }
+        },
+      }, icon('copy', 16), '复制登录码')
+      codeResult.replaceChildren(
+        h('div', { class: 'ws-code-panel' },
+          h('p', { class: 'ws-code-title' }, '备用登录码'),
+          h('code', { class: 'ws-code', tabindex: '0' }, generated.inviteCode),
+          h('div', { class: 'ws-actions' }, copyButton),
+          h('p', { class: 'ws-hint' }, '这个登录码只显示这一次；刷新后不能再次查看。请保存好，或在忘记时重新生成。'),
+        ),
+      )
+    } catch (error) {
+      errorBox.textContent = error?.message || '生成备用登录码失败，请稍后再试。'
+    } finally {
+      codeBusy = false
+      codeButton.disabled = false
+    }
+  })
+  const fallbackSection = h('div', { class: 'ws-account-section' },
+    h('h3', { class: 'ws-subheading' }, '备用登录码'),
+    codeStatus,
+    h('div', { class: 'ws-actions' }, codeButton),
+    codeResult,
+  )
+
   return h('section', { class: 'detail-card workspace-card ws-account-card' },
     h('div', { class: 'ws-account-top' },
       h('span', { class: 'ws-avatar', 'aria-hidden': 'true' }, icon('users', 22)),
@@ -521,16 +819,72 @@ function accountCard(user) {
       h('div', { class: 'ws-account-actions' }, button),
     ),
     errorBox,
+    wechatSection,
+    fallbackSection,
   )
 }
 
-function workspaceBody(user, meta, options, submissions, users) {
-  const sections = [accountCard(user)]
-  if (user.role === 'admin') sections.push(adminUsersSection(users))
-  if (user.role === 'admin' || user.role === 'reviewer') sections.push(reviewSection(user, submissions))
+function workspaceBody(user, meta, options, submissions, users, reviews, providers, authError = '') {
+  const sections = [accountCard(user, providers, authError)]
+  if (user.role === 'admin') sections.push(adminUsersSection(users, user.id))
+  if (user.role === 'admin') sections.push(adminReviewsSection(reviews))
+  if (user.role === 'admin' || user.role === 'reviewer') sections.push(reviewSection(submissions))
   sections.push(contributeSection(meta, options))
   sections.push(mySubmissionsSection(user, submissions))
   return sections
+}
+
+function adminReviewsSection(reviews) {
+  const errorBox = h('p', { class: 'ws-error', role: 'alert' })
+  const listBox = h('div', { class: 'ws-list' })
+
+  function reviewStatusLabel(status) {
+    return status === 'hidden' ? '已隐藏' : '公开'
+  }
+
+  function reviewCard(review) {
+    const button = h('button', {
+      class: 'btn btn-soft',
+      type: 'button',
+    }, icon(review.status === 'hidden' ? 'check' : 'x', 16), review.status === 'hidden' ? '恢复公开' : '隐藏')
+    let busy = false
+    button.addEventListener('click', async () => {
+      if (busy) return
+      busy = true
+      button.disabled = true
+      errorBox.textContent = ''
+      try {
+        await api.setReviewVisibility(review.id, review.status === 'visible')
+        const next = await api.adminReviews()
+        renderList(next.reviews)
+      } catch (error) {
+        errorBox.textContent = error?.message || '修改评价状态失败，请稍后再试。'
+        button.disabled = false
+        busy = false
+      }
+    })
+    return h('article', { class: 'ws-item' },
+      h('div', { class: 'ws-item-head' },
+        h('div', { class: 'ws-item-title' },
+          h('span', { class: 'ws-kind' }, '用户评价'),
+          h('span', { class: `ws-status ws-status--${review.status}` }, reviewStatusLabel(review.status)),
+        ),
+        h('span', { class: 'ws-hint' }, `${review.userName || '未知用户'} · ${formatDateTime(review.updatedAt)}`),
+      ),
+      h('p', { class: 'ws-hint' }, h('a', { href: `/place/${encodeURIComponent(review.shopId)}` }, review.shopName)),
+      h('p', { class: 'ws-review-content' }, review.content),
+      h('div', { class: 'ws-actions' }, button),
+    )
+  }
+
+  function renderList(items) {
+    setChildren(listBox, ...(items.length
+      ? items.map(reviewCard)
+      : [h('p', { class: 'ws-hint' }, '还没有用户评价。')]))
+  }
+
+  renderList(reviews)
+  return actionCard(`用户评价（${reviews.length}）`, '立即公开；隐藏只影响公开页面，作者仍能看到并修改。', [listBox, errorBox])
 }
 
 function loadingBlock() {
@@ -556,18 +910,33 @@ export function render(container, ctx) {
       await refreshSession()
       if (ctx.signal.aborted) return
       const user = getUser()
+      const authError = new URL(ctx.url).searchParams.get('wechat_error') || ''
       if (!user) {
-        setChildren(body, loginCard())
+        let providers = { wechat: {} }
+        try {
+          providers = await api.authProviders({ signal: ctx.signal })
+        } catch (error) {
+          if (isAbortError(error) || ctx.signal.aborted) return
+        }
+        if (ctx.signal.aborted) return
+        setChildren(body, loginCard(providers, authError))
+        ctx.markReady?.()
         return
       }
-      const [meta, options, submissionsResult, userResult] = await Promise.all([
+      const [meta, options, submissionsResult, userResult, reviewsResult, providerResult] = await Promise.all([
         api.meta({ signal: ctx.signal }),
         api.shopOptions({ signal: ctx.signal }),
         api.submissions({}, { signal: ctx.signal }),
         user.role === 'admin' ? api.adminUsers({ signal: ctx.signal }) : Promise.resolve({ users: [] }),
+        user.role === 'admin' ? api.adminReviews({ signal: ctx.signal }) : Promise.resolve({ reviews: [] }),
+        api.authProviders({ signal: ctx.signal }).catch((error) => {
+          if (isAbortError(error)) throw error
+          return { wechat: {} }
+        }),
       ])
       if (ctx.signal.aborted) return
-      setChildren(body, ...workspaceBody(user, meta, options, submissionsResult.submissions, userResult.users))
+      setChildren(body, ...workspaceBody(user, meta, options, submissionsResult.submissions, userResult.users, reviewsResult.reviews, providerResult, authError))
+      ctx.markReady?.()
     } catch (error) {
       if (isAbortError(error) || ctx.signal.aborted) return
       setChildren(body, errorState({
@@ -575,6 +944,7 @@ export function render(container, ctx) {
         description: error?.message || '请稍后再试。',
         onRetry: load,
       }))
+      ctx.markReady?.()
     }
   }
 

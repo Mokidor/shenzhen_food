@@ -18,7 +18,9 @@ if (app) {
 
   const router = createRouter({ main, chrome })
   router.start()
+    .catch((error) => console.error('[szms] router start failed:', error))
+    .finally(() => {
+      boot?.remove()
+    })
   refreshSession().catch(() => {})
-
-  boot?.remove()
 }

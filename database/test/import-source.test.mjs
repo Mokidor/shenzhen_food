@@ -21,7 +21,11 @@ function snapshotCommunity(dbPath) {
       invite_codes: db.prepare('SELECT * FROM invite_codes ORDER BY id').all(),
       sessions: db.prepare('SELECT * FROM sessions ORDER BY id').all(),
       submissions: db.prepare('SELECT * FROM submissions ORDER BY id').all(),
-      votes: db.prepare('SELECT * FROM votes ORDER BY user_id, shop_id').all(),
+      recommendation_votes: db.prepare('SELECT * FROM recommendation_votes ORDER BY user_id, recommendation_id').all(),
+      legacy_shop_votes: db.prepare('SELECT * FROM legacy_shop_votes ORDER BY user_id, shop_id').all(),
+      reviews: db.prepare('SELECT * FROM shop_reviews ORDER BY id').all(),
+      auth_identities: db.prepare('SELECT * FROM auth_identities ORDER BY id').all(),
+      oauth_states: db.prepare('SELECT * FROM oauth_states ORDER BY id').all(),
       moderation_log: db.prepare('SELECT * FROM moderation_log ORDER BY id').all(),
       userShops: db.prepare("SELECT * FROM shops WHERE origin <> 'sheet' ORDER BY id").all(),
       userRecommendations: db.prepare("SELECT * FROM recommendations WHERE origin = 'user' ORDER BY id").all(),
@@ -98,8 +102,17 @@ test('source import updates source rows, hides removed rows, and preserves all c
         },
       })
 
-      store.toggleShopVote({ userId: member.user.id, shopId: targetShopId, value: 1 })
-      store.toggleShopVote({ userId: admin.user.id, shopId: targetShopId, value: -1 })
+      store.toggleRecommendationVote({ userId: member.user.id, recommendationId: 'xucXdV-2', value: 1 })
+      store.toggleRecommendationVote({ userId: admin.user.id, recommendationId: 'xucXdV-2', value: -1 })
+      store.saveShopReview({ userId: member.user.id, shopId: targetShopId, content: '导入保留测试评价' })
+      store.loginWithWechat({
+        channel: 'service_account',
+        appId: 'wx-import-test',
+        openid: 'import-openid',
+        unionid: 'import-unionid',
+        nickname: '微信导入测试',
+      })
+      store.createOAuthState({ channel: 'service_account', mode: 'login' })
     } finally {
       store.close()
     }

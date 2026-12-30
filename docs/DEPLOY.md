@@ -41,6 +41,8 @@ szms.agentloom.cn {
 
 Caddy 不在 `docker-compose.yml` 中：如果你把 Caddy 也放进另一个 Compose 项目，就需要使用 Compose 网络里的服务名访问应用，而不是本文件的 `127.0.0.1` 方案。
 
+**代码更新后必须重启应用容器。** Compose 把源码只读挂载进容器，前端静态文件每次请求都会读到最新文件，但 Node 进程加载的 `backend/src/*.mjs` 不会热更新；只刷新浏览器会出现“新前端调用旧后端”的情况（例如详情接口暂时没有 `sourceReviews`、新管理接口 404）。改完代码后执行 `docker compose restart szms`（或 `docker compose up -d --force-recreate`），再强制刷新页面。
+
 ## 启动
 
 ```bash
@@ -82,7 +84,8 @@ docker compose up -d
 - 运行库使用 WAL；服务内默认每 24 小时做一次在线备份（`SZMS_BACKUP_INTERVAL_HOURS`，设为 `0` 关闭；备份目录 `SZMS_BACKUP_DIR`）。服务内备份依赖容器存活，宿主级定时备份更稳。
 - 手动备份：`pnpm backup:db`（`VACUUM INTO` + 完整性检查 + 保留期清理）。
 - 更新源数据：`pnpm sync:db`。它默认先备份，再增量 upsert 源店铺/推荐/报告；消失的源行标记 `hidden`，社区表和用户内容保留。`pnpm build:db` 只用于全新空库，有管理员/用户数据的库会被保护逻辑拒绝。
-- 如果宿主机没有 Node/pnpm，可通过 Compose 运行同等脚本：`docker compose run --rm szms node database/scripts/fetch-sheet.mjs`、`docker compose run --rm szms node database/scripts/import-source.mjs`、`docker compose run --rm szms node database/scripts/backup-db.mjs`。
+- 升级代码引入新表时，建议先停服务，在容器里跑完迁移再启动，避免旧进程仍按旧表结构工作。当前按需执行的迁移/初始化脚本包括 `migrate-votes.mjs`、`migrate-reviews.mjs`、`migrate-wechat.mjs`、`migrate-source-reviews.mjs`；原表追评还要用 `approve-source-commenters.mjs` 批准昵称（可用 `--no-backup` 跳过额外备份）。
+- 如果宿主机没有 Node/pnpm，可通过 Compose 运行同等脚本：`docker compose run --rm szms node database/scripts/fetch-sheet.mjs`、`docker compose run --rm szms node database/scripts/import-source.mjs`、`docker compose run --rm szms node database/scripts/backup-db.mjs`。原表追评示例：`docker compose run --rm szms node database/scripts/migrate-source-reviews.mjs`，再 `docker compose run --rm szms node database/scripts/approve-source-commenters.mjs 星野 火鸡味锅巴`（昵称按管理员确认的名单替换）；源昵称和已有账号不同名时加 `--alias 牛蛙刺身=牛蛙`。
 
 ## 排障
 
@@ -102,3 +105,24 @@ docker compose up -d
 | [deploy/Caddyfile.local-test](../deploy/Caddyfile.local-test) | 不改 DNS 的本地 Host 路由验证（监听 43119） |
 | [deploy/README.md](../deploy/README.md) | 宿主机 Caddy 接入、启动与排障 |
 | [deploy/szms.service](../deploy/szms.service) | 不使用 Compose 时的 systemd 备选示例 |
+
+## 微信登录配置（可选）
+
+代码已经支持两条通道；没有配置时，登录页不会显示微信登录按钮。两条通道可以只开一条，也可以同时开启：
+
+- **服务号网页授权**（用户在微信客户端内打开网页）：需要已认证的服务号；在服务号后台把 `szms.agentloom.cn` 加到「网页授权域名」，并按微信要求把校验文件放到网站根目录。
+- **微信开放平台网站应用**（PC 扫码/快速登录）：需要审核通过的网站应用和开发者资质；在开放平台配置授权回调域名。
+
+在宿主机项目目录创建 `.env`（不会进入 Git），参考 [.env.example](../.env.example)：
+
+```dotenv
+SZMS_PUBLIC_ORIGIN=https://szms.agentloom.cn
+SZMS_WECHAT_SERVICE_APP_ID=
+SZMS_WECHAT_SERVICE_APP_SECRET=
+SZMS_WECHAT_WEBSITE_APP_ID=
+SZMS_WECHAT_WEBSITE_APP_SECRET=
+```
+
+OAuth 回调地址为 `https://szms.agentloom.cn/api/auth/wechat/callback`。配置后重建/重启应用容器；`GET /api/auth/providers` 应返回对应通道为 `true`。AppSecret 只放宿主机 `.env` 或 secret 文件，不要发聊天、不要提交仓库。
+
+微信首次登录会自动注册成员；登录页的邀请码输入框在微信登录时可填，用来认领管理员预建的角色账号。微信自动注册的用户不会自动生成备用登录码，用户可在账号页主动生成或重置；管理员也可以在工作台的用户列表里为某个用户生成或重置登录码（新码只显示一次，旧码立即失效）。

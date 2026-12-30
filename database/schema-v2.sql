@@ -6,7 +6,9 @@
 -- Logical areas:
 --   content   : categories, districts, source_tabs, tips, about_notes,
 --               shops, recommendations, reports, actions, likes_entries
---   community : users, invite_codes, sessions, submissions, votes, moderation_log
+--   community : users, invite_codes, sessions, submissions, recommendation_votes,
+--               legacy_shop_votes, shop_reviews, source_reviews,
+--               source_commenter_accounts, moderation_log
 --
 -- Visibility rule used by the API (not enforced by a CHECK):
 --   * normal recommendation/search lists: shop_stats.recommendation_count > 0
@@ -75,6 +77,43 @@ CREATE TABLE invite_codes (
 CREATE INDEX idx_invite_codes_user ON invite_codes(user_id);
 CREATE UNIQUE INDEX ux_invite_codes_active_user
   ON invite_codes(user_id) WHERE revoked_at IS NULL;
+
+-- External login identities are deliberately separate from the site account.
+-- One account can bind a service-account identity and a website-app identity.
+CREATE TABLE auth_identities (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  provider TEXT NOT NULL DEFAULT 'wechat' CHECK (provider IN ('wechat')),
+  channel TEXT NOT NULL CHECK (channel IN ('service_account', 'website_app')),
+  app_id TEXT NOT NULL,
+  openid TEXT NOT NULL,
+  unionid TEXT,
+  nickname TEXT,
+  avatar_url TEXT,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  last_login_at TEXT,
+  UNIQUE (provider, app_id, openid),
+  UNIQUE (user_id, channel)
+);
+
+CREATE INDEX idx_auth_identities_user ON auth_identities(user_id);
+CREATE INDEX idx_auth_identities_unionid ON auth_identities(provider, unionid);
+
+-- Short-lived OAuth state rows. Only the hash of the state token is stored.
+CREATE TABLE oauth_states (
+  id TEXT PRIMARY KEY,
+  provider TEXT NOT NULL DEFAULT 'wechat' CHECK (provider IN ('wechat')),
+  channel TEXT NOT NULL CHECK (channel IN ('service_account', 'website_app')),
+  mode TEXT NOT NULL CHECK (mode IN ('login', 'bind')),
+  user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+  invite_id TEXT REFERENCES invite_codes(id) ON DELETE SET NULL,
+  expires_at TEXT NOT NULL,
+  consumed_at TEXT,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX idx_oauth_states_expiry ON oauth_states(expires_at);
 
 CREATE TABLE sessions (
   id TEXT PRIMARY KEY,
@@ -229,10 +268,24 @@ CREATE INDEX idx_reports_reporter ON reports(reporter_user_id);
 CREATE UNIQUE INDEX ux_reports_sheet_row
   ON reports(source_tab, source_row) WHERE origin = 'sheet';
 
--- One live evaluation per logged-in user per shop: 1 = 夯, -1 = 拉.
--- A blacklist-only shop has no recommendation card to evaluate; it is
--- reachable through the blacklist view.
-CREATE TABLE votes (
+-- One live evaluation per logged-in user per recommendation: 1 = 夯, -1 = 拉.
+-- A shop with several recommended dishes can collect one vote for each dish;
+-- there is no shop-level vote. A blacklist-only shop has no recommendation
+-- card to evaluate; it is reachable through the blacklist view.
+CREATE TABLE recommendation_votes (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  recommendation_id TEXT NOT NULL REFERENCES recommendations(id) ON DELETE CASCADE,
+  value INTEGER NOT NULL DEFAULT 1 CHECK (value IN (-1, 1)),
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (user_id, recommendation_id)
+);
+
+CREATE INDEX idx_recommendation_votes_recommendation ON recommendation_votes(recommendation_id);
+
+-- Shop-level votes captured before per-recommendation voting. They could not
+-- be attributed to one specific dish and stay read-only; new votes never
+-- write here. The API counts them only in the shop total.
+CREATE TABLE legacy_shop_votes (
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   shop_id TEXT NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
   value INTEGER NOT NULL DEFAULT 1 CHECK (value IN (-1, 1)),
@@ -240,7 +293,56 @@ CREATE TABLE votes (
   PRIMARY KEY (user_id, shop_id)
 );
 
-CREATE INDEX idx_votes_shop ON votes(shop_id);
+CREATE INDEX idx_legacy_shop_votes_shop ON legacy_shop_votes(shop_id);
+
+-- One public text review per logged-in user per shop. Reviews appear
+-- immediately; owners can edit/withdraw them and admins can hide them.
+CREATE TABLE shop_reviews (
+  id TEXT PRIMARY KEY,
+  shop_id TEXT NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  content TEXT NOT NULL CHECK (length(trim(content)) BETWEEN 1 AND 1000),
+  status TEXT NOT NULL DEFAULT 'visible' CHECK (status IN ('visible', 'hidden')),
+  hidden_at TEXT,
+  hidden_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE (user_id, shop_id)
+);
+
+CREATE INDEX idx_shop_reviews_shop ON shop_reviews(shop_id, status, updated_at);
+CREATE INDEX idx_shop_reviews_user ON shop_reviews(user_id);
+
+-- Approved source-sheet nicknames linked to real site accounts. Only mapped
+-- names become user-linked follow-up reviews; unapproved names stay in the
+-- recommendation text.
+CREATE TABLE source_commenter_accounts (
+  normalized_name TEXT PRIMARY KEY,
+  author_name TEXT NOT NULL,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX idx_source_commenter_accounts_user ON source_commenter_accounts(user_id);
+
+-- Follow-up comments ("追评") extracted from the source feedback columns and
+-- attributed to the mapped account. They are read-only source content shown in
+-- the shop's review area, separate from editable site reviews.
+CREATE TABLE source_reviews (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  shop_id TEXT NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
+  recommendation_id TEXT REFERENCES recommendations(id) ON DELETE SET NULL,
+  author_name TEXT NOT NULL,
+  content TEXT NOT NULL,
+  source_tab TEXT,
+  source_row INTEGER,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX idx_source_reviews_shop ON source_reviews(shop_id);
+CREATE INDEX idx_source_reviews_recommendation ON source_reviews(recommendation_id);
+CREATE INDEX idx_source_reviews_user ON source_reviews(user_id);
 
 CREATE TABLE moderation_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -323,10 +425,20 @@ SELECT
     WHERE r.shop_id = s.id AND r.status = 'published') AS recommendation_count,
   (SELECT COUNT(*) FROM reports rp
     WHERE rp.shop_id = s.id AND rp.status = 'published') AS report_count,
-  (SELECT COUNT(*) FROM votes v
-    WHERE v.shop_id = s.id AND v.value = 1) AS site_like_count,
-  (SELECT COUNT(*) FROM votes v
-    WHERE v.shop_id = s.id AND v.value = -1) AS site_dislike_count,
+  (SELECT COUNT(*) FROM recommendation_votes rv
+    JOIN recommendations r ON r.id = rv.recommendation_id
+    WHERE r.shop_id = s.id AND r.status = 'published' AND rv.value = 1)
+  + (SELECT COUNT(*) FROM legacy_shop_votes lv
+    WHERE lv.shop_id = s.id AND lv.value = 1) AS site_like_count,
+  (SELECT COUNT(*) FROM recommendation_votes rv
+    JOIN recommendations r ON r.id = rv.recommendation_id
+    WHERE r.shop_id = s.id AND r.status = 'published' AND rv.value = -1)
+  + (SELECT COUNT(*) FROM legacy_shop_votes lv
+    WHERE lv.shop_id = s.id AND lv.value = -1) AS site_dislike_count,
+  (SELECT COUNT(*) FROM legacy_shop_votes lv
+    WHERE lv.shop_id = s.id AND lv.value = 1) AS legacy_like_count,
+  (SELECT COUNT(*) FROM legacy_shop_votes lv
+    WHERE lv.shop_id = s.id AND lv.value = -1) AS legacy_dislike_count,
   (SELECT COALESCE(SUM(r.source_likes_sheet + r.source_likes_log), 0)
     FROM recommendations r
     WHERE r.shop_id = s.id AND r.status = 'published') AS source_like_count,

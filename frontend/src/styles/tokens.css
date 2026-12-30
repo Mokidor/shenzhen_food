@@ -25,6 +25,9 @@
   --ui-shadow-2: 0 20px 50px rgba(55, 36, 20, 0.16);
   --ui-shadow-3: 0 30px 80px rgba(35, 20, 10, 0.22);
   --ui-header-h: 68px;
+  --ui-safe-top: env(safe-area-inset-top, 0px);
+  --ui-safe-left: env(safe-area-inset-left, 0px);
+  --ui-safe-right: env(safe-area-inset-right, 0px);
   --ui-bottom-nav-h: 62px;
   --ui-radius-s: 10px;
   --ui-radius-m: 16px;

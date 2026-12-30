@@ -142,6 +142,7 @@ export function render(container, ctx) {
             load()
           } : null,
         }))
+        ctx.markReady?.()
         return
       }
       const summary = h('div', { class: 'results-summary', role: 'status', 'aria-live': 'polite' },
@@ -151,6 +152,7 @@ export function render(container, ctx) {
         summary,
         h('div', { class: 'warning-list' }, ...result.groups.map((group) => warningCard(group))),
       )
+      ctx.markReady?.()
     } catch (error) {
       if (isAbortError(error) || controller.signal.aborted || seq !== requestSeq) return
       clearTimeout(skeletonTimer)
@@ -161,6 +163,7 @@ export function render(container, ctx) {
         description: error?.message || '请稍后再试。',
         onRetry: () => load({ initial: !hasRendered }),
       }))
+      ctx.markReady?.()
     }
   }
 

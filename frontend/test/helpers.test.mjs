@@ -106,3 +106,23 @@ test('display feedback merges source and site evaluations into 夯/拉 and deriv
     { positive: 40, negative: 6, checkins: 46 },
   )
 })
+
+test('recommendation feedback stays scoped to one dish', async () => {
+  const { recommendationFeedback } = await import('../src/lib/feedback.js')
+  assert.deepEqual(
+    recommendationFeedback({ likes: 2, praise: 1, siteLikes: 1, criticism: 3, siteDislikes: 1, checkins: 99 }),
+    { positive: 4, negative: 4, checkins: 8 },
+  )
+  assert.deepEqual(recommendationFeedback({}), { positive: 0, negative: 0, checkins: 0 })
+  assert.deepEqual(recommendationFeedback({ item: '茉莉花香拿铁', praise: 1, criticism: 3 }), { positive: 1, negative: 3, checkins: 4 })
+})
+
+
+test('wechat login channel follows the browser and configured providers', async () => {
+  const { pickWechatChannel } = await import('../src/lib/auth.js')
+  const both = { wechat: { service_account: true, website_app: true } }
+  assert.equal(pickWechatChannel(both, 'Mozilla/5.0 MicroMessenger/8.0'), 'service_account')
+  assert.equal(pickWechatChannel(both, 'Mozilla/5.0 Chrome/140'), 'website_app')
+  assert.equal(pickWechatChannel({ wechat: { service_account: true, website_app: false } }, 'Mozilla/5.0 Chrome/140'), null)
+  assert.equal(pickWechatChannel({ wechat: { service_account: false, website_app: true } }, 'Mozilla/5.0 MicroMessenger/8.0'), 'website_app')
+})

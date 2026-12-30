@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -30,9 +30,10 @@ test('builds shops, recommendation rows and reports without losing source rows',
   withDb((db, result) => {
     assert.equal(result.recommendations, 276)
     assert.equal(result.reports, 27)
-    assert.equal(result.shops, 288)
+    assert.equal(result.shops, 286)
     assert.equal(result.blackOnlyShops, 24)
-    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM shops WHERE status = 'active'").get().n, 288)
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM shops WHERE status = 'active'").get().n, 286)
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM shops').get().n, 288)
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM recommendations').get().n, 276)
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM reports').get().n, 27)
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM recommendations WHERE shop_id IS NULL").get().n, 0)
@@ -50,23 +51,47 @@ test('drink and snack rows without an address become one brand-level shop', () =
       FROM shops s
       WHERE s.name = '一点点'
     `).get()
+    assert.equal(brand.id, 'sheet-shop-3588463639c71d02')
     assert.equal(brand.scope, 'brand')
     assert.equal(brand.address, null)
-    assert.equal(brand.recs, 4)
+    assert.equal(brand.recs, 6)
+    assert.equal(db.prepare("SELECT shop_id FROM recommendations WHERE id = '8bpu3j-5'").get().shop_id, brand.id)
 
     const oneDot = db.prepare(`
-      SELECT s.id, s.name, s.scope,
+      SELECT s.id, s.name, s.scope, s.status, s.merged_into,
              (SELECT COUNT(*) FROM recommendations r WHERE r.shop_id = s.id) AS recs
       FROM shops s
       WHERE s.name = '1点点'
     `).get()
+    assert.equal(oneDot.id, 'sheet-shop-a70a4ec6de5f253d')
     assert.equal(oneDot.scope, 'brand')
-    assert.equal(oneDot.recs, 2)
+    assert.equal(oneDot.status, 'merged')
+    assert.equal(oneDot.merged_into, brand.id)
+    assert.equal(oneDot.recs, 0)
     assert.notEqual(oneDot.id, brand.id)
 
+    const lucky = db.prepare(`
+      SELECT s.id, s.name, s.recs, s.status, s.merged_into FROM (
+        SELECT s.id, s.name, s.status, s.merged_into,
+               (SELECT COUNT(*) FROM recommendations r WHERE r.shop_id = s.id) AS recs
+        FROM shops s WHERE s.name = '瑞幸咖啡'
+      ) s
+    `).get()
+    assert.equal(lucky.id, 'sheet-shop-9af942885200498d')
+    assert.equal(lucky.recs, 5)
+    const luckyAlias = db.prepare(`
+      SELECT s.id, s.name, s.status, s.merged_into,
+             (SELECT COUNT(*) FROM recommendations r WHERE r.shop_id = s.id) AS recs
+      FROM shops s WHERE s.name = '瑞星咖啡'
+    `).get()
+    assert.equal(luckyAlias.id, 'sheet-shop-08b924a32b153610')
+    assert.equal(luckyAlias.status, 'merged')
+    assert.equal(luckyAlias.merged_into, lucky.id)
+    assert.equal(luckyAlias.recs, 0)
+
     assert.equal(
-      db.prepare("SELECT COUNT(*) AS n FROM shops WHERE scope = 'brand'").get().n,
-      43,
+      db.prepare("SELECT COUNT(*) AS n FROM shops WHERE scope = 'brand' AND status = 'active'").get().n,
+      41,
     )
     assert.equal(
       db.prepare("SELECT COUNT(*) AS n FROM shops WHERE scope = 'brand' AND (address IS NOT NULL AND TRIM(address) <> '')").get().n,
@@ -140,7 +165,8 @@ test('keeps specific-shop warnings as blacklist-only shops and broad warnings as
     assert.deepEqual(new Set(broad.map((row) => row.target_kind)), new Set(['brand', 'area']))
     assert.equal(db.prepare(`
       SELECT COUNT(*) AS n FROM shops s
-      WHERE NOT EXISTS (SELECT 1 FROM recommendations r WHERE r.shop_id = s.id)
+      WHERE s.status = 'active'
+        AND NOT EXISTS (SELECT 1 FROM recommendations r WHERE r.shop_id = s.id)
     `).get().n, 24)
   })
 })
@@ -158,6 +184,136 @@ test('copies the unchanged source tables', () => {
       6,
     )
   })
+})
+
+test('votes migration keeps old shop votes and moves attributable ones to recommendations', async () => {
+  const { migrateVotes } = await import('../scripts/migrate-votes.mjs')
+  const schema = readFileSync(new URL('../schema-v2.sql', import.meta.url), 'utf8')
+  const dir = mkdtempSync(join(tmpdir(), 'szms-votes-migration-'))
+  const dbPath = join(dir, 'old.sqlite')
+  try {
+    const old = new DatabaseSync(dbPath)
+    old.exec(schema)
+    // Turn the fresh schema back into the pre-recommendation-votes shape.
+    old.exec(`
+      DROP VIEW shop_stats;
+      DROP TABLE recommendation_votes;
+      DROP TABLE legacy_shop_votes;
+      CREATE TABLE votes (
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        shop_id TEXT NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
+        value INTEGER NOT NULL DEFAULT 1 CHECK (value IN (-1, 1)),
+        recommendation_id TEXT REFERENCES recommendations(id) ON DELETE SET NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (user_id, shop_id)
+      );
+      CREATE INDEX idx_votes_shop ON votes(shop_id);
+      CREATE INDEX idx_votes_recommendation ON votes(recommendation_id);
+    `)
+    old.exec(`
+      INSERT INTO users(id, display_name, role) VALUES
+        ('u-mig', '用户一', 'member'), ('u-mig2', '用户二', 'member');
+      INSERT INTO shops(id, name, category, scope, origin) VALUES
+        ('s-one', '单推荐店', 'food', 'branch', 'sheet'),
+        ('s-multi', '多推荐店', 'drink', 'brand', 'sheet');
+      INSERT INTO recommendations(id, shop_id, origin, user_id, item, status) VALUES
+        ('r-one', 's-one', 'user', 'u-mig', '菜一', 'published'),
+        ('r-multi-a', 's-multi', 'user', 'u-mig', '饮品一', 'published'),
+        ('r-multi-b', 's-multi', 'user', 'u-mig', '饮品二', 'published');
+      INSERT INTO votes(user_id, shop_id, value, recommendation_id) VALUES
+        ('u-mig', 's-one', 1, NULL),
+        ('u-mig', 's-multi', -1, NULL),
+        ('u-mig2', 's-multi', 1, 'r-multi-b');
+    `)
+    old.close()
+
+    assert.equal(migrateVotes({ dbPath, backup: false }).changed, true)
+    const db = new DatabaseSync(dbPath)
+    try {
+      assert.equal(db.prepare("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'votes'").get(), undefined)
+      assert.deepEqual(
+        db.prepare('SELECT user_id, recommendation_id, value FROM recommendation_votes ORDER BY user_id, recommendation_id').all()
+          .map((row) => ({ ...row })),
+        [
+          { user_id: 'u-mig', recommendation_id: 'r-one', value: 1 },
+          { user_id: 'u-mig2', recommendation_id: 'r-multi-b', value: 1 },
+        ],
+      )
+      assert.deepEqual(
+        db.prepare('SELECT user_id, shop_id, value FROM legacy_shop_votes ORDER BY user_id, shop_id').all()
+          .map((row) => ({ ...row })),
+        [{ user_id: 'u-mig', shop_id: 's-multi', value: -1 }],
+      )
+      const one = db.prepare("SELECT * FROM shop_stats WHERE shop_id = 's-one'").get()
+      assert.equal(one.site_like_count, 1)
+      assert.equal(one.site_dislike_count, 0)
+      assert.equal(one.legacy_like_count, 0)
+      const multi = db.prepare("SELECT * FROM shop_stats WHERE shop_id = 's-multi'").get()
+      assert.equal(multi.site_like_count, 1)
+      assert.equal(multi.site_dislike_count, 1)
+      assert.equal(multi.legacy_like_count, 0)
+      assert.equal(multi.legacy_dislike_count, 1)
+    } finally {
+      db.close()
+    }
+    assert.equal(migrateVotes({ dbPath, backup: false }).changed, false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('votes migration also accepts the original shop-vote table without value or recommendation columns', async () => {
+  const { migrateVotes } = await import('../scripts/migrate-votes.mjs')
+  const schema = readFileSync(new URL('../schema-v2.sql', import.meta.url), 'utf8')
+  const dir = mkdtempSync(join(tmpdir(), 'szms-votes-legacy-'))
+  const dbPath = join(dir, 'old.sqlite')
+  try {
+    const old = new DatabaseSync(dbPath)
+    old.exec(schema)
+    old.exec(`
+      DROP VIEW shop_stats;
+      DROP TABLE recommendation_votes;
+      DROP TABLE legacy_shop_votes;
+      CREATE TABLE votes (
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        shop_id TEXT NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (user_id, shop_id)
+      );
+      INSERT INTO users(id, display_name, role) VALUES
+        ('u-old', '老用户一', 'member'), ('u-old2', '老用户二', 'member');
+      INSERT INTO shops(id, name, category, scope, origin) VALUES
+        ('s-one', '老单推荐店', 'food', 'branch', 'sheet'),
+        ('s-multi', '老多推荐店', 'drink', 'brand', 'sheet');
+      INSERT INTO recommendations(id, shop_id, origin, user_id, item, status) VALUES
+        ('r-old', 's-one', 'user', 'u-old', '老菜', 'published'),
+        ('r-old-a', 's-multi', 'user', 'u-old', '老饮品一', 'published'),
+        ('r-old-b', 's-multi', 'user', 'u-old', '老饮品二', 'published');
+      INSERT INTO votes(user_id, shop_id) VALUES
+        ('u-old', 's-one'), ('u-old2', 's-multi');
+    `)
+    old.close()
+
+    assert.equal(migrateVotes({ dbPath, backup: false }).changed, true)
+    const db = new DatabaseSync(dbPath)
+    try {
+      assert.deepEqual(
+        db.prepare('SELECT user_id, recommendation_id, value FROM recommendation_votes ORDER BY user_id').all()
+          .map((row) => ({ ...row })),
+        [{ user_id: 'u-old', recommendation_id: 'r-old', value: 1 }],
+      )
+      assert.deepEqual(
+        db.prepare('SELECT user_id, shop_id, value FROM legacy_shop_votes ORDER BY user_id').all()
+          .map((row) => ({ ...row })),
+        [{ user_id: 'u-old2', shop_id: 's-multi', value: 1 }],
+      )
+    } finally {
+      db.close()
+    }
+    assert.equal(migrateVotes({ dbPath, backup: false }).changed, false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('refuses to rebuild a database that already has community data', () => {

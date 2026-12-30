@@ -58,9 +58,9 @@ test('health and meta describe the v2 content snapshot', async () => {
 
   const { response, body } = await get('/api/meta')
   assert.equal(response.status, 200)
-  assert.equal(body.totals.items, 264)
+  assert.equal(body.totals.items, 262)
   assert.equal(body.totals.recommendations, 276)
-  assert.equal(body.totals.shops, 288)
+  assert.equal(body.totals.shops, 286)
   assert.equal(body.totals.blackOnlyShops, 24)
   assert.equal(body.totals.warnings, 27)
   assert.equal(body.totals.warningGroups, 26)
@@ -70,7 +70,7 @@ test('health and meta describe the v2 content snapshot', async () => {
   assert.equal(body.source.tabs.length, 20)
 
   const categories = Object.fromEntries(body.categories.map((row) => [row.key, row.count]))
-  assert.deepEqual(categories, { food: 219, drink: 19, snack: 24, entertainment: 2 })
+  assert.deepEqual(categories, { food: 219, drink: 17, snack: 24, entertainment: 2 })
 
   const districts = Object.fromEntries(body.districts.map((row) => [row.name, row.count]))
   assert.equal(districts['福田区'], 35)
@@ -83,7 +83,7 @@ test('health and meta describe the v2 content snapshot', async () => {
 test('items are canonical shops and brand-level grouping keeps recommendations', async () => {
   const all = await get('/api/items')
   assert.equal(all.response.status, 200)
-  assert.equal(all.body.total, 264)
+  assert.equal(all.body.total, 262)
   assert.equal(all.body.items.length, 24)
   assert.equal(all.body.page, 1)
   assert.ok(all.body.totalPages >= 11)
@@ -99,18 +99,68 @@ test('items are canonical shops and brand-level grouping keeps recommendations',
   assert.ok(futian.body.items.every((item) => item.district === '福田区'))
 
   const drinks = await get('/api/items?category=drink')
-  assert.equal(drinks.body.total, 19)
+  assert.equal(drinks.body.total, 17)
   assert.ok(drinks.body.items.every((item) => item.category === 'drink'))
 
   const snackAndDistrict = await get('/api/items?category=snack&district=' + encodeURIComponent('福田区'))
   assert.equal(snackAndDistrict.body.total, 0)
 
-  // Four source recommendation rows for 一点点 become one brand-level shop.
+  // Six source recommendation rows for 一点点/1点点 become one brand-level shop.
   const oneDot = await get('/api/items?q=' + encodeURIComponent('一点点'))
   const oneDotShop = oneDot.body.items.find((item) => item.name === '一点点')
   assert.ok(oneDotShop)
-  assert.equal(oneDotShop.recommendationCount, 4)
+  assert.equal(oneDotShop.id, 'sheet-shop-3588463639c71d02')
+  assert.equal(oneDotShop.recommendationCount, 6)
   assert.equal(oneDotShop.scope, 'brand')
+  const aliasSearch = await get('/api/items?q=' + encodeURIComponent('1点点'))
+  assert.ok(aliasSearch.body.items.some((item) => item.name === '一点点'))
+  const mergedLink = await get('/api/items/sheet-shop-a70a4ec6de5f253d')
+  assert.equal(mergedLink.response.status, 200)
+  assert.equal(mergedLink.body.item.name, '一点点')
+  assert.equal(mergedLink.body.recommendations.length, 6)
+
+  const lucky = await get('/api/items?q=' + encodeURIComponent('瑞幸咖啡'))
+  const luckyShop = lucky.body.items.find((item) => item.name === '瑞幸咖啡')
+  assert.ok(luckyShop)
+  assert.equal(luckyShop.id, 'sheet-shop-9af942885200498d')
+  assert.equal(luckyShop.recommendationCount, 5)
+  const luckyAlias = await get('/api/items?q=' + encodeURIComponent('瑞星咖啡'))
+  assert.ok(luckyAlias.body.items.some((item) => item.name === '瑞幸咖啡'))
+  const luckyOldLink = await get('/api/items/sheet-shop-08b924a32b153610')
+  assert.equal(luckyOldLink.response.status, 200)
+  assert.equal(luckyOldLink.body.item.name, '瑞幸咖啡')
+  assert.equal(luckyOldLink.body.recommendations.length, 5)
+})
+
+test('random pick respects filters and avoids repeating the previous shop', async () => {
+  const any = await get('/api/random')
+  assert.equal(any.response.status, 200)
+  assert.ok(any.body.item)
+  assert.ok(any.body.item.id)
+  assert.ok(any.body.item.recommendationCount > 0)
+
+  const drink = await get('/api/random?category=drink')
+  assert.equal(drink.response.status, 200)
+  assert.equal(drink.body.item.category, 'drink')
+  assert.equal(drink.body.item.district, null)
+
+  const anotherDrink = await get('/api/random?category=drink&exclude=' + encodeURIComponent(drink.body.item.id))
+  assert.ok(anotherDrink.body.item)
+  assert.notEqual(anotherDrink.body.item.id, drink.body.item.id)
+
+  const nanshan = await get('/api/random?category=food&district=' + encodeURIComponent('南山区'))
+  assert.equal(nanshan.body.item.category, 'food')
+  assert.equal(nanshan.body.item.district, '南山区')
+
+  const empty = await get('/api/random?category=drink&district=' + encodeURIComponent('南山区'))
+  assert.equal(empty.response.status, 200)
+  assert.equal(empty.body.item, null)
+
+  // There is only one source shop in 盐田区; excluding it must not dead-end.
+  const only = await get('/api/random?category=food&district=' + encodeURIComponent('盐田区'))
+  assert.ok(only.body.item)
+  const fallback = await get('/api/random?category=food&district=' + encodeURIComponent('盐田区') + '&exclude=' + encodeURIComponent(only.body.item.id))
+  assert.equal(fallback.body.item.id, only.body.item.id)
 })
 
 test('items sort by merged likes/praise and paginate without repeating rows', async () => {
@@ -125,7 +175,7 @@ test('items sort by merged likes/praise and paginate without repeating rows', as
   const page2 = await get('/api/items?pageSize=10&page=2')
   assert.equal(page2.body.page, 2)
   assert.equal(page2.body.items.length, 10)
-  assert.equal(page2.body.total, 264)
+  assert.equal(page2.body.total, 262)
   assert.notDeepEqual(page1.body.items.map((item) => item.id), page2.body.items.map((item) => item.id))
 })
 
@@ -161,8 +211,10 @@ test('item detail carries the shop, recommendation rows and reports', async () =
   assert.equal(detail.body.item.name, '潮汕食代168')
   assert.equal(detail.body.item.address, '福保地铁站附近')
   assert.deepEqual(detail.body.warnings, [])
+  assert.deepEqual(detail.body.sourceReviews, [])
   assert.equal(detail.body.recommendations.length, 1)
   assert.equal(detail.body.recommendations[0].recommender, 'E')
+  assert.equal(detail.body.recommendations[0].myVote, 0)
 
   // The old recommendation id still resolves to the canonical shop.
   const byRecId = await get('/api/items/' + encodeURIComponent(detail.body.item.id))
@@ -201,6 +253,51 @@ test('warnings keep all reports and group by canonical shop or broad target', as
   assert.equal(tips.response.status, 200)
   assert.equal(tips.body.total, 7)
   assert.ok(tips.body.tips.some((tip) => tip.name === '闲鱼'))
+  assert.ok(tips.body.tips.some((tip) => tip.name === '美团外卖宝藏券'))
+  assert.ok(!tips.body.tips.some((tip) => tip.name === 'x'))
+})
+
+test('multi-recommendation shops expose every recommendation and search matches the right one', async () => {
+  const byDish = await get('/api/items?q=' + encodeURIComponent('葡萄冰萃美式'))
+  const shop = byDish.body.items.find((item) => item.name === '瑞幸咖啡')
+  assert.ok(shop)
+  assert.equal(shop.recommendationCount, 5)
+  assert.equal(shop.recommendations.length, 5)
+  const grape = shop.recommendations.find((row) => row.item === '葡萄冰萃美式')
+  assert.ok(grape)
+  assert.deepEqual(shop.matchedRecommendationIds, [grape.id])
+  const latte = shop.recommendations.find((row) => row.item === '茉莉花香拿铁')
+  assert.equal(latte.criticism, 3)
+  assert.equal(latte.praise, 1)
+
+  // Searching a term shared by two recommendations marks both, not only the first.
+  const americano = await get('/api/items?q=' + encodeURIComponent('美式'))
+  const coffee = americano.body.items.find((item) => item.name === '瑞幸咖啡')
+  assert.ok(coffee)
+  assert.deepEqual(
+    coffee.recommendations.filter((row) => coffee.matchedRecommendationIds.includes(row.id)).map((row) => row.item).sort(),
+    ['小黄油美式', '葡萄冰萃美式'],
+  )
+
+  // A shop-name search still falls back to one primary suggestion per shop.
+  const byShop = await get('/api/suggest?q=' + encodeURIComponent('瑞幸') + '&limit=6')
+  assert.equal(byShop.body.suggestions.filter((row) => row.name === '瑞幸咖啡').length, 1)
+
+  // A dish-name search suggests the matched recommendation, not the primary one.
+  const byRec = await get('/api/suggest?q=' + encodeURIComponent('葡萄') + '&limit=6')
+  const hit = byRec.body.suggestions.find((row) => row.name === '瑞幸咖啡')
+  assert.ok(hit)
+  assert.equal(hit.item, '葡萄冰萃美式')
+  assert.equal(hit.recommendationId, grape.id)
+  assert.match(hit.label, /瑞幸咖啡 · 葡萄冰萃美式/)
+
+  // Multi-term suggestions use the same AND rule as search.
+  const byTerms = await get('/api/suggest?q=' + encodeURIComponent('瑞幸 葡萄') + '&limit=6')
+  assert.ok(byTerms.body.suggestions.some((row) => row.name === '瑞幸咖啡' && row.recommendationId === grape.id))
+
+  // Food shops keep the dish name in recommendations (item is empty there).
+  const foodSuggestion = await get('/api/suggest?q=' + encodeURIComponent('牛腩饭') + '&limit=6')
+  assert.ok(foodSuggestion.body.suggestions.some((row) => row.name === '潮汕食代168' && /牛腩饭/.test(row.label)))
 })
 
 test('suggestions and stats are built from the same normalized shop data', async () => {
@@ -214,7 +311,7 @@ test('suggestions and stats are built from the same normalized shop data', async
 
   const stats = await get('/api/stats')
   assert.equal(stats.response.status, 200)
-  assert.equal(stats.body.totals.places, 264)
+  assert.equal(stats.body.totals.places, 262)
   assert.equal(stats.body.totals.recommendations, 276)
   assert.equal(stats.body.totals.contributors, 82)
   assert.equal(stats.body.totals.likes, 15)
@@ -223,7 +320,7 @@ test('suggestions and stats are built from the same normalized shop data', async
   assert.equal(stats.body.totals.siteDislikes, 0)
   assert.equal(stats.body.totals.warnings, 27)
   assert.equal(stats.body.totals.food, 219)
-  assert.equal(stats.body.totals.drink, 19)
+  assert.equal(stats.body.totals.drink, 17)
   assert.equal(stats.body.topContributors[0].name, '苏幕遮')
   assert.equal(stats.body.topContributors[0].count, 31)
   assert.equal(stats.body.topLiked[0].name, '麓叔三不炒')
@@ -258,4 +355,11 @@ test('serves the SPA shell and lets client routes fall through', async () => {
 
   const missingAsset = await get('/src/does-not-exist.js')
   assert.equal(missingAsset.response.status, 404)
+
+  const asset = await fetch(`${baseUrl}/src/main.js`)
+  const etag = asset.headers.get('etag')
+  assert.ok(etag, 'static assets have an ETag')
+  const revalidated = await fetch(`${baseUrl}/src/main.js`, { headers: { 'If-None-Match': etag } })
+  assert.equal(revalidated.status, 304)
+  assert.equal((await revalidated.arrayBuffer()).byteLength, 0)
 })

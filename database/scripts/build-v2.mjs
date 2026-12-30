@@ -27,6 +27,14 @@ const BROAD_REPORT_PREFIXES = [
   ['地铁站所有', 'area'],
 ]
 
+// Confirmed brand aliases. Keys are v1 normalized_name values. The old alias
+// shop is kept as a merged stub so existing links still resolve, while its
+// recommendations move to the canonical shop.
+const BRAND_ALIASES = new Map([
+  ['1点点', { name: '一点点', normalized: '一点点' }],
+  ['瑞星咖啡', { name: '瑞幸咖啡', normalized: '瑞幸咖啡' }],
+])
+
 function normalizeText(value) {
   return String(value ?? '').normalize('NFKC').toLowerCase()
 }
@@ -55,7 +63,7 @@ function hasCommunityData(dbPath) {
     const tables = new Set(
       db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row.name),
     )
-    for (const table of ['users', 'invite_codes', 'sessions', 'submissions', 'votes', 'moderation_log']) {
+    for (const table of ['users', 'invite_codes', 'auth_identities', 'oauth_states', 'sessions', 'submissions', 'recommendation_votes', 'legacy_shop_votes', 'votes', 'shop_reviews', 'source_commenter_accounts', 'source_reviews', 'moderation_log']) {
       if (tables.has(table) && db.prepare(`SELECT 1 FROM "${table}" LIMIT 1`).get() !== undefined) return true
     }
     for (const table of ['shops', 'recommendations', 'reports']) {
@@ -154,8 +162,8 @@ export function buildV2Database(options = {}) {
     const insertShop = shadow.prepare(`
       INSERT INTO shops(
         id, name, normalized_name, district, address, category, scope, brand,
-        search_text, sort_order, status, origin
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 'sheet')
+        search_text, sort_order, status, merged_into, origin
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'sheet')
     `)
     const insertRecommendation = shadow.prepare(`
       INSERT INTO recommendations(
@@ -175,29 +183,62 @@ export function buildV2Database(options = {}) {
 
     const recommendationShops = new Map()
     const shopsByGroup = new Map()
+    const aliasShops = new Map()
     for (const place of places) {
       const address = String(place.address ?? '').trim()
       const brandLevel = (place.category === 'drink' || place.category === 'snack') && !address
+      const alias = brandLevel ? BRAND_ALIASES.get(place.normalized_name) : null
+      const canonicalNormalized = alias?.normalized ?? place.normalized_name
       const groupKey = brandLevel
-        ? `${place.category}|brand|${place.normalized_name}`
+        ? `${place.category}|brand|${canonicalNormalized}`
         : `${place.category}|branch|${place.normalized_name}|${place.district ?? ''}|${address}`
+      if (alias) {
+        const aliasKey = `${place.category}|brand|${place.normalized_name}`
+        let aliasShop = aliasShops.get(aliasKey)
+        if (!aliasShop) {
+          aliasShop = {
+            id: stableId('sheet-shop', aliasKey),
+            name: place.name,
+            normalized_name: place.normalized_name,
+            category: place.category,
+            sort_order: place.sort_order,
+            rows: [],
+            mergedInto: stableId('sheet-shop', groupKey),
+          }
+          aliasShops.set(aliasKey, aliasShop)
+        }
+        aliasShop.sort_order = Math.min(aliasShop.sort_order, place.sort_order)
+        aliasShop.rows.push(place)
+      }
       let group = shopsByGroup.get(groupKey)
       if (!group) {
-        group = { groupKey, brandLevel, rows: [] }
+        group = {
+          groupKey,
+          brandLevel,
+          rows: [],
+          canonicalName: alias?.name ?? place.name,
+          canonicalNormalized,
+        }
         shopsByGroup.set(groupKey, group)
       }
       group.rows.push(place)
+    }
+    for (const group of shopsByGroup.values()) {
+      if (!group.brandLevel) continue
+      const canonicalSource = group.rows.find((row) => row.normalized_name === group.canonicalNormalized)
+      if (canonicalSource) group.canonicalName = canonicalSource.name
     }
 
     for (const group of [...shopsByGroup.values()].sort((a, b) => a.rows[0].sort_order - b.rows[0].sort_order)) {
       const first = group.rows[0]
       const shopId = stableId('sheet-shop', group.groupKey)
-      const name = first.name
+      const name = group.brandLevel ? group.canonicalName : first.name
+      const normalizedName = group.brandLevel ? group.canonicalNormalized : first.normalized_name
       const address = group.brandLevel ? null : nullableText(first.address)
       const shop = {
         id: shopId,
         name,
-        normalized_name: first.normalized_name,
+        normalized_name: normalizedName,
         district: group.brandLevel ? null : (first.district || null),
         address,
         category: first.category,
@@ -214,6 +255,18 @@ export function buildV2Database(options = {}) {
       insertShop.run(
         shop.id, shop.name, shop.normalized_name, shop.district, shop.address,
         shop.category, shop.scope, shop.brand, shop.search_text, shop.sort_order,
+        'active', null,
+      )
+    }
+    for (const alias of [...aliasShops.values()].sort((a, b) => a.sort_order - b.sort_order)) {
+      const searchText = normalizeText([
+        alias.name,
+        ...alias.rows.map((row) => row.search_text ?? ''),
+      ].join(' | '))
+      insertShop.run(
+        alias.id, alias.name, alias.normalized_name, null, null,
+        alias.category, 'brand', alias.name, searchText, alias.sort_order,
+        'merged', alias.mergedInto,
       )
     }
 
@@ -288,6 +341,7 @@ export function buildV2Database(options = {}) {
       insertShop.run(
         shop.id, shop.name, shop.normalized_name, shop.district, shop.address,
         shop.category, shop.scope, shop.brand, shop.search_text, shop.sort_order,
+        'active', null,
       )
     }
 

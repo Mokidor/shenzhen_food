@@ -178,6 +178,7 @@ export function render(container, ctx) {
           ? h('p', { class: 'dashboard-note' }, stats.about.summaryNote)
           : null,
       )
+      ctx.markReady?.()
     } catch (error) {
       if (isAbortError(error) || ctx.signal.aborted) return
       setChildren(content, errorState({
@@ -185,6 +186,7 @@ export function render(container, ctx) {
         description: error?.message || '请稍后再试。',
         onRetry: () => { load() },
       }))
+      ctx.markReady?.()
     }
   }
 

@@ -4,7 +4,8 @@
   left: 0;
   right: 0;
   z-index: 80;
-  height: var(--ui-header-h);
+  height: calc(var(--ui-safe-top) + var(--ui-header-h));
+  padding-top: var(--ui-safe-top);
   color: var(--ui-text);
   background: color-mix(in srgb, var(--ui-bg) 92%, transparent);
   border-bottom: 1px solid transparent;
@@ -30,7 +31,7 @@
   display: flex;
   align-items: center;
   gap: 18px;
-  height: 100%;
+  height: var(--ui-header-h);
 }
 
 .brand {
@@ -164,6 +165,8 @@
   display: none;
   height: calc(var(--ui-bottom-nav-h) + env(safe-area-inset-bottom));
   padding-bottom: env(safe-area-inset-bottom);
+  padding-left: var(--ui-safe-left);
+  padding-right: var(--ui-safe-right);
   background: color-mix(in srgb, var(--ui-text) 6%, var(--ui-surface));
   border-top: 1px solid color-mix(in srgb, var(--ui-text) 14%, transparent);
   box-shadow: 0 -8px 24px color-mix(in srgb, #000 8%, transparent);

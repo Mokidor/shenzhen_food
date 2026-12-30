@@ -26,6 +26,12 @@ const CATEGORY_INFO = {
   entertainment: { label: '休闲娱乐', description: '按摩、足疗等非吃饭去处', sortOrder: 3 },
 }
 
+// Manual display-label corrections while keeping the raw sheet cell untouched.
+// The source doc still uses the placeholder "x" for the WeChat search tip.
+const TIP_NAME_CORRECTIONS = new Map([
+  ['x', '美团外卖宝藏券'],
+])
+
 const PLACE_TABS = {
   福田区: { category: 'food', district: '福田区', headerRow: 0 },
   罗湖区: { category: 'food', district: '罗湖区', headerRow: 0 },
@@ -362,8 +368,9 @@ export function buildDatabase(options = {}) {
     const tips = []
     if (tipsSheet) {
       for (let r = 1; r < (tipsSheet.rows?.length ?? 0); r++) {
-        const name = valueAt(tipsSheet, r, 1)
-        if (!name) continue
+        const rawName = valueAt(tipsSheet, r, 1)
+        if (!rawName) continue
+        const name = TIP_NAME_CORRECTIONS.get(rawName) ?? rawName
         const tip = {
           id: `tip-${r + 1}`,
           sourceRow: r + 1,

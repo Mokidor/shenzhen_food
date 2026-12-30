@@ -53,6 +53,7 @@ export function render(container, ctx) {
           return card
         })),
       )
+      ctx.markReady?.()
     } catch (error) {
       if (isAbortError(error) || ctx.signal.aborted) return
       setChildren(resultsRegion, errorState({
@@ -60,6 +61,7 @@ export function render(container, ctx) {
         description: error?.message || '请稍后再试。',
         onRetry: () => { load() },
       }))
+      ctx.markReady?.()
     }
   }
 

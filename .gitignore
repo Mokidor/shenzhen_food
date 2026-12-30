@@ -1,6 +1,6 @@
 # ---------------------------------------------------------------------------
 # Runtime data — MUST NOT be committed
-# Contains real users, hashed invite codes, sessions, submissions, votes and
+# Contains real users, hashed invite codes, sessions, submissions, recommendation votes and
 # moderation history. Keep these files local and rely on pnpm backup:db.
 # ---------------------------------------------------------------------------
 database/data/

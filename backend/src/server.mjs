@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url'
 import { createRepository } from './repository.mjs'
 import { createCommunityStore } from './community.mjs'
 import { createBaiduMapResolver } from './baidu-map.mjs'
+import { createWechatClient } from './wechat.mjs'
 import { buildCenteredMapLink, buildMapLink, hasExplicitMapLink } from '../../frontend/src/lib/map.js'
 import { backupDatabase } from '../../database/scripts/backup-db.mjs'
 
@@ -19,6 +20,8 @@ const PROJECT_ROOT = resolve(HERE, '../..')
 const DEFAULT_DB_PATH = resolve(PROJECT_ROOT, 'database/data/szms.sqlite')
 const DEFAULT_FRONTEND_DIR = resolve(PROJECT_ROOT, 'frontend')
 const SESSION_COOKIE = 'szms_session'
+const OAUTH_STATE_COOKIE = 'szms_oauth_state'
+const OAUTH_STATE_SECONDS = 10 * 60
 const SESSION_MAX_AGE_SECONDS = 30 * 24 * 60 * 60
 const MAX_JSON_BYTES = 64 * 1024
 
@@ -93,7 +96,21 @@ export function createServer(options = {}) {
   }
   const community = createCommunityStore(dbPath)
   const repository = createRepository(dbPath)
+  // Warm the small metadata/stats read caches so the first visitor does not pay
+  // for the full aggregation pass after every server deploy or restart.
+  repository.getMeta()
+  repository.getStats()
   const mapResolver = options.mapResolver ?? createBaiduMapResolver()
+  const wechatClient = options.wechatClient ?? createWechatClient({
+    serviceAccount: {
+      appId: process.env.SZMS_WECHAT_SERVICE_APP_ID,
+      appSecret: process.env.SZMS_WECHAT_SERVICE_APP_SECRET,
+    },
+    websiteApp: {
+      appId: process.env.SZMS_WECHAT_WEBSITE_APP_ID,
+      appSecret: process.env.SZMS_WECHAT_WEBSITE_APP_SECRET,
+    },
+  })
 
   async function sendJson(res, status, body, headOnly = false) {
     const payload = Buffer.from(JSON.stringify(body))
@@ -126,18 +143,40 @@ export function createServer(options = {}) {
     res.end()
   }
 
-  async function sendFile(res, filePath, headOnly = false) {
+  async function sendFile(req, res, filePath, headOnly = false) {
     const info = await stat(filePath)
     if (!info.isFile()) return false
-    const payload = await readFile(filePath)
     const type = MIME_TYPES[extname(filePath).toLowerCase()] ?? 'application/octet-stream'
-    const headers = {
+    const etag = `W/"${info.size.toString(16)}-${Math.trunc(info.mtimeMs).toString(16)}"`
+    const lastModified = new Date(info.mtimeMs).toUTCString()
+    const cacheHeaders = {
       ...SECURITY_HEADERS,
+      'Cache-Control': 'no-cache',
+      ETag: etag,
+      'Last-Modified': lastModified,
+    }
+    if (type.startsWith('text/html')) cacheHeaders['Content-Security-Policy'] = CSP
+    let notModified = false
+    const ifNoneMatch = req.headers['if-none-match']
+    if (typeof ifNoneMatch === 'string' && ifNoneMatch.trim()) {
+      const tags = ifNoneMatch.split(',').map((tag) => tag.trim())
+      notModified = tags.includes('*') || tags.some((tag) => tag.replace(/^W\//, '') === etag.replace(/^W\//, ''))
+    } else {
+      const ifModifiedSince = req.headers['if-modified-since']
+      const since = typeof ifModifiedSince === 'string' ? Date.parse(ifModifiedSince) : NaN
+      notModified = Number.isFinite(since) && Math.trunc(info.mtimeMs / 1000) * 1000 <= since
+    }
+    if (notModified) {
+      res.writeHead(304, cacheHeaders)
+      res.end()
+      return true
+    }
+    const payload = await readFile(filePath)
+    const headers = {
+      ...cacheHeaders,
       'Content-Type': type,
       'Content-Length': payload.length,
-      'Cache-Control': 'no-cache',
     }
-    if (type.startsWith('text/html')) headers['Content-Security-Policy'] = CSP
     res.writeHead(200, headers)
     if (headOnly) res.end()
     else res.end(payload)
@@ -185,6 +224,93 @@ export function createServer(options = {}) {
     if (maxAgeSeconds === 0) parts.push('Expires=Thu, 01 Jan 1970 00:00:00 GMT')
     if (requestIsSecure(req)) parts.push('Secure')
     return parts.join('; ')
+  }
+
+  function oauthStateCookie(req, value, maxAgeSeconds) {
+    const parts = [
+      `${OAUTH_STATE_COOKIE}=${value}`,
+      'Path=/api/auth/wechat',
+      'HttpOnly',
+      'SameSite=Lax',
+      `Max-Age=${maxAgeSeconds}`,
+    ]
+    if (maxAgeSeconds === 0) parts.push('Expires=Thu, 01 Jan 1970 00:00:00 GMT')
+    if (requestIsSecure(req)) parts.push('Secure')
+    return parts.join('; ')
+  }
+
+  function publicOrigin(req) {
+    const configured = options.publicOrigin ?? process.env.SZMS_PUBLIC_ORIGIN
+    if (configured) return String(configured).replace(/\/+$/, '')
+    const proto = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim()
+      || (req.socket?.encrypted ? 'https' : 'http')
+    return `${proto}://${req.headers.host}`
+  }
+
+  function redirectAuthError(res, code) {
+    sendRedirect(res, `/workspace?wechat_error=${encodeURIComponent(code || 'wechat_failed')}`)
+  }
+
+  async function handleWechatCallback(req, res, url) {
+    res.setHeader('Set-Cookie', oauthStateCookie(req, '', 0))
+    try {
+      const state = url.searchParams.get('state') || ''
+      const stateCookie = parseCookies(req)[OAUTH_STATE_COOKIE] || ''
+      if (!state || !stateCookie || state !== stateCookie) {
+        redirectAuthError(res, 'state_invalid')
+        return
+      }
+      const oauth = community.consumeOAuthState(state)
+      if (!oauth) {
+        redirectAuthError(res, 'state_invalid')
+        return
+      }
+      if (!wechatClient.channels()[oauth.channel]) {
+        redirectAuthError(res, 'wechat_not_configured')
+        return
+      }
+      if (oauth.mode === 'bind') {
+        const viewer = currentUser(req)
+        if (!viewer || viewer.id !== oauth.userId) {
+          redirectAuthError(res, 'bind_session_mismatch')
+          return
+        }
+      }
+      const code = url.searchParams.get('code') || ''
+      if (!code) {
+        redirectAuthError(res, 'access_denied')
+        return
+      }
+      const identity = await wechatClient.exchangeCode({ channel: oauth.channel, code })
+      if (oauth.mode === 'bind') {
+        const viewer = currentUser(req)
+        community.bindWechatIdentity({
+          userId: viewer.id,
+          channel: oauth.channel,
+          appId: identity.appId,
+          openid: identity.openid,
+          unionid: identity.unionid,
+          nickname: identity.nickname,
+          avatarUrl: identity.avatarUrl,
+        })
+        sendRedirect(res, '/workspace')
+        return
+      }
+      const session = community.loginWithWechat({
+        channel: oauth.channel,
+        appId: identity.appId,
+        openid: identity.openid,
+        unionid: identity.unionid,
+        nickname: identity.nickname,
+        avatarUrl: identity.avatarUrl,
+        inviteId: oauth.inviteId,
+      })
+      res.appendHeader('Set-Cookie', sessionCookie(req, session.token, SESSION_MAX_AGE_SECONDS))
+      sendRedirect(res, '/workspace')
+    } catch (error) {
+      const code = error?.code || 'wechat_failed'
+      redirectAuthError(res, code)
+    }
   }
 
   function currentUser(req) {
@@ -244,6 +370,14 @@ export function createServer(options = {}) {
       return true
     }
 
+    if (pathname === '/api/auth/providers') {
+      await sendJson(res, 200, { wechat: wechatClient.channels() }, headOnly)
+      return true
+    }
+    if (pathname === '/api/auth/wechat/callback') {
+      await handleWechatCallback(req, res, url)
+      return true
+    }
     if (pathname === '/api/auth/me') {
       await sendJson(res, 200, { user: currentUser(req) }, headOnly)
       return true
@@ -251,6 +385,11 @@ export function createServer(options = {}) {
     if (pathname === '/api/admin/users') {
       requireUser(req, ['admin'])
       await sendJson(res, 200, { users: community.listUsers() }, headOnly)
+      return true
+    }
+    if (pathname === '/api/admin/reviews') {
+      requireUser(req, ['admin'])
+      await sendJson(res, 200, { reviews: community.listAdminReviews() }, headOnly)
       return true
     }
     if (pathname === '/api/shop-options') {
@@ -276,6 +415,14 @@ export function createServer(options = {}) {
     }
     if (pathname === '/api/items') {
       await sendJson(res, 200, repository.listItems(query, currentUser(req)?.id ?? null), headOnly)
+      return true
+    }
+    if (pathname === '/api/random') {
+      await sendJson(res, 200, repository.randomItem({
+        category: query.category ?? '',
+        district: query.district ?? '',
+        exclude: query.exclude ?? '',
+      }), headOnly)
       return true
     }
     const itemMatch = pathname.match(/^\/api\/items\/([^/]+)$/)
@@ -327,13 +474,122 @@ export function createServer(options = {}) {
 
     const body = await readJsonBody(req)
 
-    const voteMatch = pathname.match(/^\/api\/shops\/([^/]+)\/vote$/)
+    const reviewWithdrawMatch = pathname.match(/^\/api\/shops\/([^/]+)\/review\/withdraw$/)
+    if (reviewWithdrawMatch) {
+      const user = requireUser(req)
+      const id = decodePath(reviewWithdrawMatch[1])
+      if (id === null) throw apiError(400, 'bad_request', '无效的店铺编号')
+      const result = community.withdrawShopReview({ userId: user.id, shopId: id })
+      await sendJson(res, 200, result)
+      return
+    }
+
+    const shopReviewMatch = pathname.match(/^\/api\/shops\/([^/]+)\/review$/)
+    if (shopReviewMatch) {
+      const user = requireUser(req)
+      const id = decodePath(shopReviewMatch[1])
+      if (id === null) throw apiError(400, 'bad_request', '无效的店铺编号')
+      const review = community.saveShopReview({
+        userId: user.id,
+        shopId: id,
+        content: body.content,
+      })
+      await sendJson(res, 200, { review })
+      return
+    }
+
+    const reviewVisibilityMatch = pathname.match(/^\/api\/admin\/reviews\/([^/]+)\/visibility$/)
+    if (reviewVisibilityMatch) {
+      const admin = requireUser(req, ['admin'])
+      const id = decodePath(reviewVisibilityMatch[1])
+      if (id === null) throw apiError(400, 'bad_request', '无效的评价编号')
+      const review = community.setReviewVisibility({
+        actorUserId: admin.id,
+        reviewId: id,
+        hidden: body.hidden,
+      })
+      await sendJson(res, 200, { review })
+      return
+    }
+
+    const voteMatch = pathname.match(/^\/api\/recommendations\/([^/]+)\/vote$/)
     if (voteMatch) {
       const user = requireUser(req)
       const id = decodePath(voteMatch[1])
-      if (id === null) throw apiError(400, 'bad_request', '无效的店铺编号')
-      const result = community.toggleShopVote({ userId: user.id, shopId: id, value: body.value })
+      if (id === null) throw apiError(400, 'bad_request', '无效的推荐编号')
+      const result = community.toggleRecommendationVote({
+        userId: user.id,
+        recommendationId: id,
+        value: body.value,
+      })
       await sendJson(res, 200, result)
+      return
+    }
+
+    if (pathname === '/api/auth/wechat/start') {
+      const channel = String(body.channel ?? '')
+      const mode = body.mode === 'bind' ? 'bind' : 'login'
+      if (body.mode !== undefined && mode !== body.mode) {
+        throw apiError(400, 'invalid_mode', '不支持的登录模式')
+      }
+      if (!wechatClient.channels()[channel]) {
+        throw apiError(503, 'wechat_not_configured', '这个微信登录通道尚未配置')
+      }
+      let viewer = null
+      let invite = null
+      if (mode === 'bind') {
+        viewer = requireUser(req)
+        if (body.inviteCode) throw apiError(400, 'invalid_payload', '绑定微信时不要填写邀请码')
+      } else if (body.inviteCode) {
+        invite = community.resolveInviteCode(body.inviteCode)
+        if (!invite) throw apiError(400, 'invalid_invite', '邀请码无效或已失效')
+      }
+      const state = community.createOAuthState({
+        channel,
+        mode,
+        userId: viewer?.id ?? null,
+        inviteId: invite?.inviteId ?? null,
+        ttlSeconds: OAUTH_STATE_SECONDS,
+      })
+      const redirectUri = `${publicOrigin(req)}/api/auth/wechat/callback`
+      const url = wechatClient.authorizationUrl({ channel, state: state.state, redirectUri })
+      res.setHeader('Set-Cookie', oauthStateCookie(req, state.state, OAUTH_STATE_SECONDS))
+      await sendJson(res, 200, { url })
+      return
+    }
+
+    if (pathname === '/api/auth/login-code') {
+      const user = requireUser(req)
+      const result = community.rotateLoginCodeForUser({
+        userId: user.id,
+        generatedByUserId: user.id,
+        label: '备用登录码',
+      })
+      await sendJson(res, 200, result)
+      return
+    }
+
+    const adminLoginCodeMatch = pathname.match(/^\/api\/admin\/users\/([^/]+)\/login-code$/)
+    if (adminLoginCodeMatch) {
+      const admin = requireUser(req, ['admin'])
+      const id = decodePath(adminLoginCodeMatch[1])
+      if (id === null) throw apiError(400, 'bad_request', '无效的用户编号')
+      const result = community.rotateLoginCodeForUser({
+        userId: id,
+        generatedByUserId: admin.id,
+        label: '管理员重置登录码',
+      })
+      await sendJson(res, 200, result)
+      return
+    }
+
+    const userRoleMatch = pathname.match(/^\/api\/admin\/users\/([^/]+)\/role$/)
+    if (userRoleMatch) {
+      const admin = requireUser(req, ['admin'])
+      const id = decodePath(userRoleMatch[1])
+      if (id === null) throw apiError(400, 'bad_request', '无效的用户编号')
+      const user = community.updateUserRole({ actorUserId: admin.id, userId: id, role: body.role })
+      await sendJson(res, 200, { user })
       return
     }
 
@@ -401,7 +657,7 @@ export function createServer(options = {}) {
     }
 
     try {
-      const served = await sendFile(res, candidate, headOnly)
+      const served = await sendFile(req, res, candidate, headOnly)
       if (served) return
     } catch (error) {
       if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') throw error
@@ -414,7 +670,7 @@ export function createServer(options = {}) {
       return
     }
     try {
-      const served = await sendFile(res, resolve(frontendDir, 'index.html'), headOnly)
+      const served = await sendFile(req, res, resolve(frontendDir, 'index.html'), headOnly)
       if (!served) sendText(res, 404, 'Not found')
     } catch (error) {
       if (error?.code === 'ENOENT') {
@@ -470,7 +726,7 @@ export function createServer(options = {}) {
       }
       await handleStatic(req, res, url.pathname, method === 'HEAD')
     } catch (error) {
-      const known = Number.isInteger(error?.status) && error.status >= 400 && error.status < 500
+      const known = Number.isInteger(error?.status) && error.status >= 400 && error.status < 600
       if (!res.headersSent) {
         if (known) {
           await sendJson(res, error.status, {
