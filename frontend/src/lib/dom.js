@@ -18,6 +18,8 @@ export function appendChildren(parent, children) {
 export function h(tag, attrs = {}, ...children) {
   const el = document.createElement(tag)
   const props = attrs ?? {}
+  let hasPendingValue = false
+  let pendingValue
   for (const [key, value] of Object.entries(props)) {
     if (value === undefined || value === null || value === false) continue
     if (key === 'class' || key === 'className') {
@@ -31,7 +33,8 @@ export function h(tag, attrs = {}, ...children) {
     } else if (key === 'dataset' && typeof value === 'object') {
       Object.assign(el.dataset, value)
     } else if (key === 'value') {
-      el.value = value
+      hasPendingValue = true
+      pendingValue = value
     } else if (key === 'checked' || key === 'disabled' || key === 'selected' || key === 'indeterminate') {
       el[key] = Boolean(value)
     } else if (key === 'textContent') {
@@ -45,6 +48,7 @@ export function h(tag, attrs = {}, ...children) {
     }
   }
   appendChildren(el, children)
+  if (hasPendingValue) el.value = pendingValue
   return el
 }
 
@@ -78,5 +82,5 @@ export function isAbortError(error) {
 }
 
 export function prefersReducedMotion() {
-  return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false
+  return window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches ?? false
 }

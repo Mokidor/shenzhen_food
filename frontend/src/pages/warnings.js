@@ -24,6 +24,7 @@ function reportQuote(report) {
 
 function warningCard(group) {
   const quotes = group.reports.filter((report) => report.feedback || report.extra)
+  const hasMeta = group.addresses.length > 0 || group.avoidDishes.length > 0 || group.reporters.length > 0
   return h('article', { class: 'warning-card' },
     h('div', { class: 'warning-head' },
       h('span', { class: 'warning-sign', 'aria-hidden': 'true' }, icon('alert', 21)),
@@ -34,11 +35,13 @@ function warningCard(group) {
           : h('span', { class: 'pill pill--danger-soft' }, '避雷'),
       ),
     ),
-    h('div', { class: 'warning-meta' },
-      group.addresses.length ? metaRow('mapPin', '位置', group.addresses.join('；')) : null,
-      group.avoidDishes.length ? metaRow('tag', '避雷菜', group.avoidDishes.join('；')) : null,
-      group.reporters.length ? metaRow('users', '避雷人', group.reporters.join('、')) : null,
-    ),
+    hasMeta
+      ? h('div', { class: 'warning-meta' },
+        group.addresses.length ? metaRow('mapPin', '位置', group.addresses.join('；')) : null,
+        group.avoidDishes.length ? metaRow('tag', '避雷菜', group.avoidDishes.join('；')) : null,
+        group.reporters.length ? metaRow('users', '避雷人', group.reporters.join('、')) : null,
+      )
+      : null,
     quotes.length
       ? h('div', { class: 'warning-quotes' }, ...quotes.map(reportQuote))
       : null,
@@ -51,6 +54,13 @@ function warningCard(group) {
         : '来自网站投稿（审核通过）',
     ),
   )
+}
+
+function urlForQuery(value) {
+  const params = new URLSearchParams()
+  if (value) params.set('q', value)
+  const text = params.toString()
+  return text ? `/warnings?${text}` : '/warnings'
 }
 
 export function render(container, ctx) {
@@ -69,19 +79,26 @@ export function render(container, ctx) {
     autocomplete: 'off',
   })
 
-  const searchForm = h('form', { class: 'search-box search-box--toolbar', role: 'search', onsubmit: (event) => {
-    event.preventDefault()
-    const next = input.value.trim()
+  function applyQuery(raw) {
+    const next = String(raw ?? '').trim()
     if (next === query) return
     query = next
     updateUrl()
     load()
+  }
+
+  const searchForm = h('form', { class: 'search-box search-box--toolbar', role: 'search', onsubmit: (event) => {
+    event.preventDefault()
+    applyQuery(input.value)
   } },
   h('div', { class: 'search-field' },
     icon('search', 18, 'search-leading'),
     input,
     h('button', { class: 'search-submit', type: 'submit' }, icon('search', 16), h('span', {}, '搜索')),
   ))
+  input.addEventListener('search', () => {
+    if (input.value.trim() === '' && query !== '') applyQuery('')
+  }, { signal: ctx.signal })
 
   const resultsRegion = h('div', { class: 'results-region' })
 
@@ -100,30 +117,43 @@ export function render(container, ctx) {
   )
 
   let controller = null
+  let cleanupAbort = null
   let requestSeq = 0
   let hasRendered = false
   let skeletonTimer
 
-  function updateUrl() {
-    const params = new URLSearchParams()
-    if (query) params.set('q', query)
-    const text = params.toString()
-    ctx.syncUrl(text ? `/warnings?${text}` : '/warnings')
+  ctx.signal.addEventListener('abort', () => {
+    clearTimeout(skeletonTimer)
+    cleanupAbort?.()
+    cleanupAbort = null
+    controller?.abort()
+  }, { once: true })
+
+  function updateUrl(options) {
+    ctx.syncUrl(urlForQuery(query), options)
   }
 
   async function load({ initial = false } = {}) {
+    cleanupAbort?.()
+    cleanupAbort = null
     controller?.abort()
-    controller = new AbortController()
-    if (ctx.signal.aborted) controller.abort()
-    else ctx.signal.addEventListener('abort', () => controller.abort(), { once: true })
+    const local = new AbortController()
+    controller = local
+    const onParentAbort = () => local.abort()
+    if (ctx.signal.aborted) {
+      local.abort()
+    } else {
+      ctx.signal.addEventListener('abort', onParentAbort, { once: true })
+      cleanupAbort = () => ctx.signal.removeEventListener('abort', onParentAbort)
+    }
     const seq = ++requestSeq
     if (!initial && hasRendered) {
       resultsRegion.classList.add('is-loading')
       resultsRegion.setAttribute('aria-busy', 'true')
     }
     try {
-      const result = await api.warnings(query, { signal: controller.signal })
-      if (controller.signal.aborted || seq !== requestSeq) return
+      const result = await api.warnings(query, { signal: local.signal })
+      if (local.signal.aborted || seq !== requestSeq) return
       clearTimeout(skeletonTimer)
       resultsRegion.classList.remove('is-loading')
       resultsRegion.removeAttribute('aria-busy')
@@ -154,7 +184,7 @@ export function render(container, ctx) {
       )
       ctx.markReady?.()
     } catch (error) {
-      if (isAbortError(error) || controller.signal.aborted || seq !== requestSeq) return
+      if (isAbortError(error) || local.signal.aborted || seq !== requestSeq) return
       clearTimeout(skeletonTimer)
       resultsRegion.classList.remove('is-loading')
       resultsRegion.removeAttribute('aria-busy')
@@ -164,6 +194,12 @@ export function render(container, ctx) {
         onRetry: () => load({ initial: !hasRendered }),
       }))
       ctx.markReady?.()
+    } finally {
+      ctx.signal.removeEventListener('abort', onParentAbort)
+      if (controller === local) {
+        controller = null
+        cleanupAbort = null
+      }
     }
   }
 
@@ -179,8 +215,8 @@ export function render(container, ctx) {
   }, 160)
 
   // Normalize an invalid URL query without adding history.
-  const normalized = query ? `/warnings?q=${encodeURIComponent(query)}` : '/warnings'
-  if (url.pathname + url.search !== normalized) ctx.syncUrl(normalized, { replace: true })
+  const normalized = urlForQuery(query)
+  if (url.pathname + url.search !== normalized) updateUrl({ replace: true })
 
-  load()
+  load({ initial: true })
 }

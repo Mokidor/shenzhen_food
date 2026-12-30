@@ -2,6 +2,7 @@ import { prefersReducedMotion } from './lib/dom.js'
 
 const ROUTES = [
   { name: 'home', pattern: /^\/$/, load: () => import('./pages/home.js'), title: '深圳焚诀 · 深圳本地美食检索' },
+  { name: 'districts', pattern: /^\/districts\/?$/, load: () => import('./pages/districts.js'), title: '区域分布 · 深圳焚诀' },
   { name: 'explore', pattern: /^\/explore\/?$/, load: () => import('./pages/explore.js'), title: '美食检索 · 深圳焚诀' },
   { name: 'place', pattern: /^\/place\/([^/]+)\/?$/, load: () => import('./pages/place.js'), title: '店铺详情 · 深圳焚诀', param: 'id' },
   { name: 'warnings', pattern: /^\/warnings\/?$/, load: () => import('./pages/warnings.js'), title: '避雷榜 · 深圳焚诀' },
@@ -13,6 +14,10 @@ const ROUTES = [
 
 const NOT_FOUND_TITLE = '页面走丢了 · 深圳焚诀'
 const loadNotFound = () => import('./pages/notFound.js')
+
+function isServerRoute(pathname) {
+  return pathname === '/api' || pathname.startsWith('/api/') || pathname.startsWith('/go/')
+}
 
 function matchRoute(pathname) {
   for (const route of ROUTES) {
@@ -39,6 +44,7 @@ export function createRouter({ main, chrome }) {
   let scrollTrackingBound = false
   let entryCounter = 0
   let routeRenderId = 0
+  let lastLocation = ''
   const scrollPositions = new Map()
   let pendingRestore = null
 
@@ -131,6 +137,7 @@ export function createRouter({ main, chrome }) {
 
     const pathname = window.location.pathname
     const search = window.location.search
+    lastLocation = `${pathname}${search}`
     const url = new URL(window.location.href)
     const matched = matchRoute(pathname)
     const routeName = matched?.route.name ?? 'notFound'
@@ -203,7 +210,10 @@ export function createRouter({ main, chrome }) {
     }
     const next = `${target.pathname}${target.search}${target.hash}`
     const current = `${window.location.pathname}${window.location.search}${window.location.hash}`
-    if (next === current) return true
+    if (next === current) {
+      lastLocation = `${target.pathname}${target.search}`
+      return true
+    }
     if (!replace) saveCurrentScroll()
     if (replace) {
       const state = readHistoryState()
@@ -219,12 +229,13 @@ export function createRouter({ main, chrome }) {
       else scrollPositions.set(key, initialScroll)
       window.history.pushState({ scrollKey: key }, '', next)
     }
+    lastLocation = `${target.pathname}${target.search}`
     return true
   }
 
   function navigate(url, { replace = false } = {}) {
     const target = new URL(url, window.location.origin)
-    if (target.origin !== window.location.origin) {
+    if (target.origin !== window.location.origin || isServerRoute(target.pathname)) {
       window.location.assign(target.href)
       return
     }
@@ -250,12 +261,20 @@ export function createRouter({ main, chrome }) {
     clickListenerBound = true
     document.addEventListener('click', (event) => {
       if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
-      const anchor = event.target.closest?.('a[href]')
+      const target = event.target instanceof Element ? event.target : event.target?.parentElement
+      const anchor = target?.closest?.('a[href]')
       if (!anchor) return
       if (anchor.target && anchor.target !== '_self') return
       if (anchor.hasAttribute('download') || anchor.dataset.native !== undefined) return
-      const url = new URL(anchor.href, window.location.href)
+      let url
+      try {
+        url = new URL(anchor.href, window.location.href)
+      } catch {
+        return
+      }
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') return
       if (url.origin !== window.location.origin) return
+      if (isServerRoute(url.pathname)) return
       if (url.hash) return
       event.preventDefault()
       navigate(`${url.pathname}${url.search}`)
@@ -267,7 +286,11 @@ export function createRouter({ main, chrome }) {
     ensureEntryKey()
     bindLinks()
     bindScrollTracking()
-    window.addEventListener('popstate', () => renderRoute({ restoreScroll: true }))
+    window.addEventListener('popstate', () => {
+      const nextLocation = `${window.location.pathname}${window.location.search}`
+      if (nextLocation === lastLocation) return
+      renderRoute({ restoreScroll: true })
+    })
     await renderRoute()
   }
 

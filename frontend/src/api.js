@@ -1,3 +1,5 @@
+import { isAbortError } from './lib/dom.js'
+
 export class ApiError extends Error {
   constructor(message, status = 0, payload = null) {
     super(message)
@@ -37,13 +39,13 @@ async function request(path, { signal, params, method = 'GET', body } = {}) {
       cache: 'no-store',
     })
   } catch (error) {
-    if (error?.name === 'AbortError') throw error
+    if (signal?.aborted || isAbortError(error)) throw error
     throw new ApiError('网络连接失败，请稍后再试。')
   }
 
   let responseBody = null
   try { responseBody = await response.json() } catch (error) {
-    if (error?.name === 'AbortError') throw error
+    if (signal?.aborted || isAbortError(error)) throw error
   }
   if (!response.ok) {
     const message = responseBody?.error?.message || `请求失败（${response.status}）`
@@ -75,6 +77,7 @@ export const api = {
     method: 'POST',
     body: { value },
   }),
+  checkinShop: (shopId, options) => request(`/api/shops/${encodeURIComponent(shopId)}/checkin`, { ...options, method: 'POST' }),
   saveReview: (shopId, content, options) => request(`/api/shops/${encodeURIComponent(shopId)}/review`, { ...options, method: 'POST', body: { content } }),
   withdrawReview: (shopId, options) => request(`/api/shops/${encodeURIComponent(shopId)}/review/withdraw`, { ...options, method: 'POST', body: {} }),
   adminReviews: (options) => request('/api/admin/reviews', options),
@@ -89,4 +92,10 @@ export const api = {
     body: {},
   }),
   adminUpdateUserRole: (userId, role, options) => request(`/api/admin/users/${encodeURIComponent(userId)}/role`, { ...options, method: 'POST', body: { role } }),
+  adminSyncStatus: (options) => request('/api/admin/sync', options),
+  adminTriggerSync: (payload, options) => request('/api/admin/sync', {
+    ...options,
+    method: 'POST',
+    ...(payload !== undefined ? { body: payload } : {}),
+  }),
 }

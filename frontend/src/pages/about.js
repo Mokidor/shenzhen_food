@@ -2,6 +2,8 @@ import { api } from '../api.js'
 import { h, isAbortError, setChildren } from '../lib/dom.js'
 import { icon } from '../lib/icons.js'
 import { formatDate, formatDateTime, formatNumber } from '../lib/format.js'
+import { syncStatusLabel } from '../lib/syncSummary.js'
+import { SOURCE_URL } from '../config.js'
 import { errorState, skeletonBlock } from '../components/states.js'
 
 const TAB_KIND_LABELS = {
@@ -18,13 +20,17 @@ const TAB_KIND_LABELS = {
   'places-empty': '空表',
 }
 
-function sourceCard(meta) {
+function sourceCard(meta, stats) {
+  const summaryNote = meta.summaryNote || stats.about?.summaryNote || ''
+  const sourceUrl = meta.source?.url || SOURCE_URL
+  const lastSyncedAt = meta.source?.lastSyncedAt || meta.source?.importedAt
+  const syncStatusText = meta.source?.lastSyncStatus ? syncStatusLabel(meta.source.lastSyncStatus) : ''
   return h('section', { class: 'about-card about-card--source' },
     h('div', { class: 'about-card-head' },
       h('div', {},
         h('p', { class: 'eyebrow' }, '数据来源'),
-        h('h2', { class: 'about-card-title' }, meta.source.title || meta.site.title),
-        h('p', { class: 'about-card-text' }, '一张由群友共同维护的深圳本地美食腾讯文档，网页是它的检索视图。'),
+        h('h2', { class: 'about-card-title' }, meta.source?.title || meta.site?.title || '深圳焚诀'),
+        h('p', { class: 'about-card-text' }, '一张由群友共同维护的深圳本地美食腾讯文档，网页支持定时自动增量同步，将其整理为可检索视图。'),
       ),
       h('span', { class: 'about-seal' }, '群友共创'),
     ),
@@ -32,34 +38,34 @@ function sourceCard(meta) {
       h('div', { class: 'source-row' },
         icon('clock', 16),
         h('span', {}, '快照导出'),
-        h('strong', {}, formatDate(meta.source.exportedAt)),
+        h('strong', {}, formatDate(meta.source?.exportedAt)),
       ),
       h('div', { class: 'source-row' },
         icon('sparkle', 16),
-        h('span', {}, '本次入库'),
-        h('strong', {}, formatDateTime(meta.source.importedAt)),
+        h('span', {}, '最近同步'),
+        h('strong', {}, syncStatusText ? `${formatDateTime(lastSyncedAt)} · ${syncStatusText}` : formatDateTime(lastSyncedAt)),
       ),
       h('div', { class: 'source-row' },
         icon('store', 16),
         h('span', {}, '页面收录'),
-        h('strong', {}, `${formatNumber(meta.totals.items)} 家店铺`),
+        h('strong', {}, `${formatNumber(meta.totals?.items)} 家店铺`),
       ),
       h('div', { class: 'source-row' },
         icon('alert', 16),
         h('span', {}, '避雷快照'),
-        h('strong', {}, `${formatNumber(meta.totals.warnings)} 条`) 
-        ),
+        h('strong', {}, `${formatNumber(meta.totals?.warnings)} 条`),
+      ),
       h('div', { class: 'source-row' },
         icon('store', 16),
         h('span', {}, '推荐记录'),
-        h('strong', {}, `${formatNumber(meta.totals.recommendations)} 条`),
+        h('strong', {}, `${formatNumber(meta.totals?.recommendations)} 条`),
       ),
     ),
-    meta.summaryNote
-      ? h('p', { class: 'source-quote' }, icon('quote', 16), meta.summaryNote)
+    summaryNote
+      ? h('p', { class: 'source-quote' }, icon('quote', 16), summaryNote)
       : null,
     h('div', { class: 'about-card-actions' },
-      h('a', { class: 'btn btn-primary', href: meta.source.url, target: '_blank', rel: 'noopener noreferrer' },
+      h('a', { class: 'btn btn-primary', href: sourceUrl, target: '_blank', rel: 'noopener noreferrer' },
         '打开腾讯文档原表', icon('external', 15)),
       h('a', { class: 'btn btn-soft', href: '/explore' }, '回到美食检索'),
     ),
@@ -69,16 +75,16 @@ function sourceCard(meta) {
 function pipelineCard() {
   const steps = [
     { label: '腾讯文档', note: '群友维护的原始表格' },
-    { label: '快照 JSON', note: 'database/source/sheet-data.json' },
-    { label: 'SQLite', note: 'database/data/szms.sqlite' },
-    { label: 'Node API', note: 'backend/src/server.mjs' },
-    { label: '前端页面', note: 'frontend/src/*' },
+    { label: '内容哈希检测', note: '定时轮询，无变更零写入' },
+    { label: '增量同步 SQLite / D1', note: '保留社区、审核与游客打卡' },
+    { label: 'API 服务', note: 'Node HTTP 或 Cloudflare Workers / Pages Functions' },
+    { label: '前端页面', note: 'frontend/src/* 原生 ES Modules' },
   ]
   return h('section', { class: 'about-card' },
     h('div', { class: 'about-card-head' },
       h('div', {},
         h('p', { class: 'eyebrow' }, '怎么来的'),
-        h('h2', { class: 'about-card-title' }, '一条可复现的数据链'),
+        h('h2', { class: 'about-card-title' }, '一条可复现的自动同步数据链'),
       ),
     ),
     h('ol', { class: 'pipeline' },
@@ -88,12 +94,13 @@ function pipelineCard() {
         h('span', { class: 'pipeline-note' }, step.note),
       )),
     ),
-    h('p', { class: 'about-card-text' }, '同一家店铺的多条推荐会归并到店铺；店铺级汇总夯、拉与打卡，避雷记录按店铺归组。空白行、纯序号行不会进入页面记录，整体页面不修改原表。'),
+    h('p', { class: 'about-card-text' }, '同一家店铺的多条推荐会归并到店铺；每条推荐可单独投夯/拉，整店汇总夯、拉与独立去过打卡，避雷记录按店铺归组。支持 GitHub Actions 定时同步、Cloudflare Workers Cron（付费计划）、本地服务定时轮询以及管理员在工作台手动触发增量同步；原表无变更时不写库，更新时保留全部社区与游客数据。'),
   )
 }
 
 function qualityCard(stats) {
   const quality = stats.quality ?? {}
+  const qualityIssues = stats.about?.qualityIssues ?? []
   const metrics = [
     { label: '缺地址', value: quality.missingAddress },
     { label: '缺推荐菜 / 品名', value: quality.missingDishOrItem },
@@ -114,16 +121,18 @@ function qualityCard(stats) {
         h('span', {}, metric.label),
       )),
     ),
-    h('div', { class: 'about-notes' },
-      h('h3', {}, '原表维护者记录的问题'),
-      h('ul', { class: 'note-list' },
-        ...(stats.about.qualityIssues ?? []).map((issue) => h('li', {},
-          h('strong', {}, issue.issue),
-          issue.scope ? h('span', {}, issue.scope) : null,
-          issue.suggestion ? h('em', {}, `建议：${issue.suggestion}`) : null,
-        )),
-      ),
-    ),
+    qualityIssues.length > 0
+      ? h('div', { class: 'about-notes' },
+        h('h3', {}, '原表维护者记录的问题'),
+        h('ul', { class: 'note-list' },
+          ...qualityIssues.map((issue) => h('li', {},
+            h('strong', {}, issue.issue),
+            issue.scope ? h('span', {}, issue.scope) : null,
+            issue.suggestion ? h('em', {}, `建议：${issue.suggestion}`) : null,
+          )),
+        ),
+      )
+      : null,
   )
 }
 
@@ -136,7 +145,7 @@ function profileCard(stats) {
       ),
     ),
     h('div', { class: 'profile-list' },
-      ...(stats.about.contentProfile ?? []).map((profile) => h('div', { class: 'profile-row' },
+      ...(stats.about?.contentProfile ?? []).map((profile) => h('div', { class: 'profile-row' },
         h('strong', {}, profile.category),
         h('span', {}, profile.examples),
       )),
@@ -145,7 +154,7 @@ function profileCard(stats) {
 }
 
 function nextStepsCard(stats) {
-  const steps = stats.about.nextSteps ?? []
+  const steps = stats.about?.nextSteps ?? []
   return h('section', { class: 'about-card' },
     h('div', { class: 'about-card-head' },
       h('div', {},
@@ -157,15 +166,15 @@ function nextStepsCard(stats) {
       ...steps.map((step) => h('li', {}, step.text)),
     ),
     h('div', { class: 'refresh-box' },
-      h('p', {}, '更新数据的命令（在项目根目录运行）：'),
-      h('pre', {}, h('code', {}, 'node database/scripts/fetch-sheet.mjs\nnode database/scripts/build-v2.mjs')),
-      h('p', { class: 'refresh-note' }, '抓取脚本只读取公开可访问的快照；遇到需要登录或权限的情况，请由维护者先导出表格再替换 database/source/sheet-data.json。'),
+      h('p', {}, '自动同步与手动更新：'),
+      h('pre', {}, h('code', {}, 'pnpm fetch:sheet\npnpm sync:db')),
+      h('p', { class: 'refresh-note' }, '线上已支持定时自动增量同步（GitHub Actions 定时同步至 D1 / 付费 Workers Cron / Node 环境变量 SZMS_SYNC_INTERVAL_HOURS），管理员也可在「登录 / 工作台」点击立即检查并同步。手动运行 pnpm sync:db 会先自动备份并保留社区、评价与打卡数据；仅全新空库时使用 pnpm build:db。'),
     ),
   )
 }
 
 function tabsCard(meta) {
-  const tabs = meta.source.tabs ?? []
+  const tabs = meta.source?.tabs ?? []
   return h('section', { class: 'about-card about-card--tabs' },
     h('div', { class: 'about-card-head' },
       h('div', {},
@@ -207,7 +216,7 @@ export function render(container, ctx) {
       if (ctx.signal.aborted) return
       setChildren(content,
         h('div', { class: 'about-grid' },
-          sourceCard(meta),
+          sourceCard(meta, stats),
           pipelineCard(),
           qualityCard(stats),
           profileCard(stats),

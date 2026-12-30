@@ -1,5 +1,5 @@
 import { api } from '../api.js'
-import { h, setChildren } from '../lib/dom.js'
+import { h, isAbortError, setChildren } from '../lib/dom.js'
 import { icon } from '../lib/icons.js'
 import { CATEGORY_META, formatNumber, truncate } from '../lib/format.js'
 import { placeCard } from '../components/placeCard.js'
@@ -31,10 +31,15 @@ function heroSection(ctx, { onPick } = {}) {
     autocomplete: 'off',
     spellcheck: 'false',
   })
+
+  function submitSearch(raw) {
+    const q = String(raw ?? '').trim()
+    ctx.navigate(q ? `/explore?q=${encodeURIComponent(q)}` : '/explore')
+  }
+
   const form = h('form', { class: 'search-box search-box--hero', role: 'search', onsubmit: (event) => {
     event.preventDefault()
-    const q = input.value.trim()
-    ctx.navigate(q ? `/explore?q=${encodeURIComponent(q)}` : '/explore')
+    submitSearch(input.value)
   } },
   h('div', { class: 'search-field' },
     icon('search', 20, 'search-leading'),
@@ -46,6 +51,9 @@ function heroSection(ctx, { onPick } = {}) {
     host: form,
     signal: ctx.signal,
     ariaLabel: '搜索深圳美食',
+    onSelect: (suggestion) => {
+      submitSearch(suggestion.value ?? suggestion.label ?? suggestion.name ?? input.value)
+    },
   })
 
   const quickTerms = ['潮汕', '自助', '烧烤', '麻辣烫', '火锅']
@@ -115,12 +123,16 @@ function sectionHead({ id, title, description, action }) {
 
 function districtSection(meta) {
   const districts = meta.districts ?? []
+  const actions = h('div', { class: 'district-board-actions' },
+    h('a', { class: 'text-link', href: '/districts' }, '进入区域分布', icon('arrowRight', 14)),
+    h('a', { class: 'text-link text-link--muted', href: '/explore' }, '浏览全部', icon('arrowRight', 14)),
+  )
   return h('section', { class: 'home-section', 'aria-labelledby': 'districts-title' },
     sectionHead({
       id: 'districts-title',
       title: '按区域逛',
       description: '从福田到深汕，每个区收录了多少家好店，一眼看清。',
-      action: h('a', { class: 'text-link', href: '/explore' }, '浏览全部', icon('arrowRight', 14)),
+      action: actions,
     }),
     h('div', { class: 'district-grid' },
       ...districts.map((district, index) => h('a', {
@@ -164,11 +176,12 @@ function categorySection(meta) {
 
 function popularSection(stats) {
   const items = (stats.topLiked ?? []).slice(0, 6)
+  if (items.length === 0) return null
   return h('section', { class: 'home-section', 'aria-labelledby': 'popular-title' },
     sectionHead({
       id: 'popular-title',
       title: '群友人气',
-      description: '夯、拉和反馈最多的店铺。数据不掺水，评论区都是真实群友。',
+      description: '夯、拉和反馈最多的店铺。评论和打卡都来自真实群友。',
       action: h('a', { class: 'text-link', href: '/explore?sort=praise' }, '看看榜单', icon('arrowRight', 14)),
     }),
     h('div', { class: 'place-grid' }, ...items.map((item) => placeCard(item))),
@@ -185,11 +198,12 @@ function tipMini(tip) {
 }
 
 function warningMini(group) {
-  const latest = group.reports.find((report) => report.feedback) ?? group.reports[0]
+  const reports = group.reports ?? []
+  const latest = reports.find((report) => report.feedback) ?? reports[0]
   return h('a', { class: 'mini-card mini-warning', href: '/warnings' },
     h('span', { class: 'mini-kicker' }, `避雷 · ${group.reportCount} 条记录`),
     h('strong', { class: 'mini-title' }, group.name),
-    h('span', { class: 'mini-text' }, truncate(latest?.feedback || latest?.avoidDishes || '群友提醒：这家不建议盲冲', 78)),
+    h('span', { class: 'mini-text' }, truncate(latest?.feedback || latest?.extra || latest?.avoidDishes || '群友提醒：这家不建议盲冲', 78)),
     h('span', { class: 'mini-icon' }, icon('alert', 18)),
   )
 }
@@ -219,7 +233,7 @@ function renderHomeContent({ meta, stats, tips, warnings }) {
   const warningGroups = (warnings.groups ?? []).slice()
   warningGroups.sort((a, b) => b.reportCount - a.reportCount)
   const interestingWarnings = warningGroups
-    .filter((group) => group.reports.some((report) => report.feedback))
+    .filter((group) => (group.reports ?? []).some((report) => report.feedback))
     .slice(0, 3)
   const fallbackWarnings = warningGroups.slice(0, 3)
   const tipTeasers = (tips.tips ?? []).slice(0, 3)
@@ -232,11 +246,16 @@ function renderHomeContent({ meta, stats, tips, warnings }) {
       tips: tipTeasers,
       warnings: interestingWarnings.length ? interestingWarnings : fallbackWarnings,
     }),
-  ]
+  ].filter(Boolean)
 }
 
 function fillHeroStats(statsEl, stats, meta) {
-  const coveredDistricts = (meta.districts ?? []).filter((district) => district.name !== '深圳市外' && district.name !== '深汕合作区' && district.count > 0).length
+  const coveredDistricts = (meta.districts ?? []).filter((district) => {
+    const isUrban = typeof district.kind === 'string' && district.kind
+      ? district.kind === 'district'
+      : district.name !== '深圳市外' && district.name !== '深汕合作区'
+    return isUrban && Number(district.count) > 0
+  }).length
   const values = [
     { label: '收录店铺', value: stats.totals.places, unit: '家' },
     { label: '覆盖区域', value: coveredDistricts, unit: '区' },
@@ -259,7 +278,7 @@ export function render(container, ctx) {
     try {
       pickerModulePromise ??= import('../components/randomPicker.js')
       const module = await pickerModulePromise
-      module.openRandomPicker({ trigger, meta: pickerMeta })
+      module.openRandomPicker({ trigger, meta: pickerMeta, signal: ctx.signal })
     } catch (error) {
       console.error('[szms] random picker failed:', error)
     }
@@ -286,7 +305,7 @@ export function render(container, ctx) {
       ctx.setTitle('深圳焚诀 · 深圳本地美食检索')
       ctx.markReady?.()
     } catch (error) {
-      if (ctx.signal.aborted) return
+      if (isAbortError(error) || ctx.signal.aborted) return
       setChildren(content, errorState({
         title: '内容暂时没能端上来',
         description: error?.message || '请稍后重试。',

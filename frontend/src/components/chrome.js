@@ -4,6 +4,7 @@ import { SOURCE_URL } from '../config.js'
 
 const NAV_ITEMS = [
   { route: 'home', href: '/', label: '首页' },
+  { route: 'districts', href: '/districts', label: '区域分布' },
   { route: 'explore', href: '/explore', label: '美食检索' },
   { route: 'warnings', href: '/warnings', label: '避雷榜' },
   { route: 'tips', href: '/tips', label: '省钱攻略' },
@@ -13,6 +14,7 @@ const NAV_ITEMS = [
 
 const MOBILE_ITEMS = [
   { route: 'home', href: '/', label: '首页', icon: 'home' },
+  { route: 'districts', href: '/districts', label: '区域', icon: 'compass' },
   { route: 'explore', href: '/explore', label: '检索', icon: 'search' },
   { route: 'warnings', href: '/warnings', label: '避雷', icon: 'alert' },
   { route: 'tips', href: '/tips', label: '省钱', icon: 'wallet' },
@@ -151,6 +153,13 @@ export function createChrome() {
       link.classList.toggle('is-active', active)
       if (active) link.setAttribute('aria-current', 'page')
       else link.removeAttribute('aria-current')
+    }
+    const accountLink = header.querySelector('.account-link')
+    if (accountLink) {
+      const accountActive = routeName === 'workspace'
+      accountLink.classList.toggle('is-active', accountActive)
+      if (accountActive) accountLink.setAttribute('aria-current', 'page')
+      else accountLink.removeAttribute('aria-current')
     }
     for (const link of bottomNav.querySelectorAll('.bottom-nav-link')) {
       const active = link.dataset.route === activeRoute

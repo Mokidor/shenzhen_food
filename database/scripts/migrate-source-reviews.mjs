@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 
 import { backupDatabase } from './backup-db.mjs'
+import { hasFlag, parseFlag } from '../lib/cli-args.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const DEFAULT_DB = resolve(HERE, '../data/szms.sqlite')
@@ -40,13 +41,14 @@ CREATE INDEX IF NOT EXISTS idx_source_reviews_recommendation ON source_reviews(r
 CREATE INDEX IF NOT EXISTS idx_source_reviews_user ON source_reviews(user_id);
 `
 
-export function migrateSourceReviews({ dbPath = DEFAULT_DB, backup = true, backupDir } = {}) {
+export function migrateSourceReviews({ dbPath = process.env.SZMS_DB_PATH ?? DEFAULT_DB, backup = true, backupDir } = {}) {
   const resolved = resolve(dbPath)
   if (!existsSync(resolved)) throw new Error(`数据库不存在：${resolved}`)
 
   let db = new DatabaseSync(resolved)
   let exists = false
   try {
+    db.exec('PRAGMA busy_timeout = 10000')
     const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row.name))
     exists = tables.has('source_commenter_accounts') && tables.has('source_reviews')
   } finally {
@@ -58,6 +60,7 @@ export function migrateSourceReviews({ dbPath = DEFAULT_DB, backup = true, backu
   db = new DatabaseSync(resolved)
   try {
     db.exec('PRAGMA busy_timeout = 10000')
+    db.exec('PRAGMA foreign_keys = ON')
     db.exec('BEGIN IMMEDIATE')
     db.exec(DDL)
     db.exec('COMMIT')
@@ -75,8 +78,12 @@ export function migrateSourceReviews({ dbPath = DEFAULT_DB, backup = true, backu
 const invokedDirectly = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 if (invokedDirectly) {
   try {
-    const result = migrateSourceReviews({ dbPath: process.argv[2] })
-    console.log(result.changed ? `source_reviews 迁移完成；备份：${result.backup}` : 'source_reviews 已存在，无需迁移')
+    const argv = process.argv.slice(2)
+    const flagDb = parseFlag(argv, '--db', undefined)
+    const positionalDb = argv.find((token) => !token.startsWith('--'))
+    const dbPath = flagDb ?? positionalDb ?? process.env.SZMS_DB_PATH ?? DEFAULT_DB
+    const result = migrateSourceReviews({ dbPath, backup: !hasFlag(argv, '--no-backup') })
+    console.log(result.changed ? `source_reviews 迁移完成；备份：${result.backup ?? '已跳过'}` : 'source_reviews 已存在，无需迁移')
   } catch (error) {
     console.error(error?.message ?? error)
     process.exitCode = 1

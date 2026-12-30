@@ -35,39 +35,43 @@ export function countRoll(value, { duration = 460, prefix = '', suffix = '' } = 
   )
 
   const reduced = prefersReducedMotion()
+  const finalTransform = (target) => `translateY(${-(target * 5)}%)`
 
-  requestAnimationFrame(() => {
-    if (!root.isConnected) return
-    const sample = digits[0]?.strip?.firstElementChild
-    const height = sample ? sample.getBoundingClientRect().height : 0
-    if (!height) return
+  for (const digit of digits) {
+    digit.strip.style.transform = finalTransform(digit.target)
+  }
 
-    for (const digit of digits) {
-      const final = `translateY(${-digit.target * height}px)`
-      if (reduced || typeof digit.strip.animate !== 'function' || digit.target === 0) {
-        digit.strip.style.transform = final
-        continue
+  if (!reduced && digits.length > 0) {
+    requestAnimationFrame(() => {
+      if (!root.isConnected) return
+      for (const digit of digits) {
+        const final = finalTransform(digit.target)
+        if (typeof digit.strip.animate !== 'function' || digit.target === 0) {
+          digit.strip.style.transform = final
+          continue
+        }
+        const animation = digit.strip.animate([
+          { transform: 'translateY(0)' },
+          { transform: final },
+        ], { duration, easing: 'cubic-bezier(.2,.8,.25,1)', fill: 'both' })
+        animation.onfinish = () => {
+          if (!root.isConnected) return
+          digit.strip.style.transform = final
+          animation.cancel()
+        }
+        digit.slot.classList.add('is-flash')
+        window.setTimeout(() => digit.slot.classList.remove('is-flash'), 260)
       }
-      const animation = digit.strip.animate([
-        { transform: 'translateY(0)' },
-        { transform: final },
-      ], { duration, easing: 'cubic-bezier(.2,.8,.25,1)', fill: 'both' })
-      animation.onfinish = () => {
-        digit.strip.style.transform = final
-        animation.cancel()
-      }
-      digit.slot.classList.add('is-flash')
-      window.setTimeout(() => digit.slot.classList.remove('is-flash'), 260)
-    }
 
-    if (!reduced && typeof visual.animate === 'function' && digits.length > 0) {
-      visual.animate([
-        { transform: 'translateY(0)' },
-        { transform: 'translateY(-2px)' },
-        { transform: 'translateY(0)' },
-      ], { duration: 420, easing: 'cubic-bezier(.2,.8,.25,1)' })
-    }
-  })
+      if (typeof visual.animate === 'function') {
+        visual.animate([
+          { transform: 'translateY(0)' },
+          { transform: 'translateY(-2px)' },
+          { transform: 'translateY(0)' },
+        ], { duration: 420, easing: 'cubic-bezier(.2,.8,.25,1)' })
+      }
+    })
+  }
 
   return root
 }

@@ -5,14 +5,14 @@
 # site is not available at the public domain.
 #
 # No Dockerfile is needed: the app has zero runtime dependencies and the source
-# is mounted read-only. SQLite data and backups are mounted read-write.
+# is mounted read-only. SQLite data, backups, and source snapshot dir are mounted read-write.
 services:
   szms:
     image: node:24-slim
     working_dir: /app
     command: ["node", "backend/src/server.mjs"]
     restart: unless-stopped
-    # Keep this aligned with the owner of database/data and database/backups.
+    # Keep this aligned with the owner of database/data, database/backups, and database/source.
     user: "1000:1000"
     init: true
     ports:
@@ -25,6 +25,13 @@ services:
       SZMS_BACKUP_DIR: /app/database/backups
       SZMS_BACKUP_INTERVAL_HOURS: "24"
       SZMS_BACKUP_KEEP_DAYS: "30"
+      # Scheduled Tencent Docs incremental auto-sync is disabled ("0") by default;
+      # set SZMS_SYNC_INTERVAL_HOURS=6 in .env to enable automatic periodic sync.
+      SZMS_SYNC_INTERVAL_HOURS: "${SZMS_SYNC_INTERVAL_HOURS:-0}"
+      SZMS_SYNC_DOC_ID: "${SZMS_SYNC_DOC_ID:-DR1h3c3drWVZIUkN3}"
+      TENCENT_DOCS_COOKIE: "${TENCENT_DOCS_COOKIE:-}"
+      SZMS_GUEST_SECRET: "${SZMS_GUEST_SECRET:-}"
+      SZMS_TURNSTILE_SECRET_KEY: "${SZMS_TURNSTILE_SECRET_KEY:-}"
       SZMS_PUBLIC_ORIGIN: "${SZMS_PUBLIC_ORIGIN:-https://szms.agentloom.cn}"
       SZMS_WECHAT_SERVICE_APP_ID: "${SZMS_WECHAT_SERVICE_APP_ID:-}"
       SZMS_WECHAT_SERVICE_APP_SECRET: "${SZMS_WECHAT_SERVICE_APP_SECRET:-}"
@@ -34,8 +41,9 @@ services:
       - ./:/app:ro
       - ./database/data:/app/database/data
       - ./database/backups:/app/database/backups
+      - ./database/source:/app/database/source
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:43118/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      test: ["CMD", "node", "-e", "const port = process.env.SZMS_PORT || '43118'; fetch(`http://127.0.0.1:${port}/api/health`).then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 30s
       timeout: 5s
       retries: 3

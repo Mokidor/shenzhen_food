@@ -1,7 +1,7 @@
 import { api } from '../api.js'
 import { h, isAbortError, prefersReducedMotion, setChildren } from '../lib/dom.js'
 import { icon } from '../lib/icons.js'
-import { categoryMeta, extraLabel, formatDateTime, formatNumber, headlineExtra, isDrinkOrSnack } from '../lib/format.js'
+import { categoryMeta, extraLabel, firstGlyph, formatDateTime, formatNumber, headlineExtra, isDrinkOrSnack } from '../lib/format.js'
 import { copyText, toast } from '../lib/toast.js'
 import { feedbackTotals, recommendationFeedback } from '../lib/feedback.js'
 import { buildMapHref } from '../lib/map.js'
@@ -42,11 +42,15 @@ function recommendationCard(category, recommendation, { target = false, voteCont
   const label = headlineExtra({ category, item: recommendation.item, dishes: recommendation.dishes }) || '未写品名'
   const price = isDrinkOrSnack(category) ? recommendation.price : null
   const notes = [
-    ...recommendation.notes.map((text) => h('p', { class: 'rec-note' }, text)),
-    ...recommendation.goodNotes.map((text) => h('p', { class: 'rec-note rec-note--good' }, `夯：${text}`)),
-    ...recommendation.badNotes.map((text) => h('p', { class: 'rec-note rec-note--bad' }, `拉：${text}`)),
-    ...recommendation.extraNotes.map((text) => h('p', { class: 'rec-note' }, text)),
+    ...(recommendation.notes ?? []).map((text) => h('p', { class: 'rec-note' }, text)),
+    ...(recommendation.goodNotes ?? []).map((text) => h('p', { class: 'rec-note rec-note--good' }, `夯：${text}`)),
+    ...(recommendation.badNotes ?? []).map((text) => h('p', { class: 'rec-note rec-note--bad' }, `拉：${text}`)),
+    ...(recommendation.extraNotes ?? []).map((text) => h('p', { class: 'rec-note' }, text)),
   ]
+  const hasSourceRow = Boolean(recommendation.source?.row)
+  const sourceLabel = hasSourceRow
+    ? `原表第 ${recommendation.source.row} 行`
+    : '网站投稿（审核通过）'
   return h('article', {
     class: `rec-card${target ? ' is-target' : ''}`,
     id: `rec-${recommendation.id}`,
@@ -68,12 +72,14 @@ function recommendationCard(category, recommendation, { target = false, voteCont
       : h('p', { class: 'rec-note rec-note--empty' }, '这一条暂时没有更多备注。'),
     h('footer', { class: 'rec-foot' },
       voteControls,
-      recommendation.source ? h('span', { class: 'rec-source' }, `原表第 ${recommendation.source.row} 行`) : null,
+      h('span', { class: 'rec-source' }, sourceLabel),
     ),
   )
 }
 
 function warningLinked(report) {
+  const hasFoot = Boolean(report.reporter || report.sourceRow)
+  const reporterLabel = report.reporter || '群友反馈'
   return h('div', { class: 'linked-warning' },
     h('div', { class: 'linked-warning-head' },
       icon('alert', 17),
@@ -83,8 +89,8 @@ function warningLinked(report) {
     report.avoidDishes ? h('p', {}, `避雷菜：${report.avoidDishes}`) : null,
     report.feedback ? h('p', {}, report.feedback) : null,
     report.extra ? h('p', {}, report.extra) : null,
-    report.reporter
-      ? h('span', { class: 'linked-warning-foot' }, `—— ${report.reporter}${report.sourceRow ? `，第 ${report.sourceRow} 行` : '（网站投稿）'}`)
+    hasFoot
+      ? h('span', { class: 'linked-warning-foot' }, `—— ${reporterLabel}${report.sourceRow ? `，第 ${report.sourceRow} 行` : '（网站投稿）'}`)
       : null,
   )
 }
@@ -103,6 +109,7 @@ function createReviewCard({
   viewer = null,
   reviewDraft,
   onRefresh,
+  navigate,
 }) {
   const entries = [
     ...reviews.map((review) => ({
@@ -168,8 +175,9 @@ function createReviewCard({
         await onRefresh?.()
       } catch (error) {
         if (error?.status === 401) {
-          toast('先登录再评价', { tone: 'info' })
-          window.location.assign('/workspace')
+          toast('请先登录后再写文字评价', { tone: 'info' })
+          if (navigate) navigate('/workspace')
+          else window.location.assign('/workspace')
           return
         }
         errorBox.textContent = error?.message || '评价保存失败，请稍后再试。'
@@ -272,8 +280,8 @@ function createReviewCard({
 
 function buildDetail({
   item,
-  warnings,
-  related,
+  warnings = [],
+  related = [],
   recommendations = [],
   reviews = [],
   sourceReviews = [],
@@ -281,6 +289,7 @@ function buildDetail({
   viewer = null,
   reviewDraft,
   onRefresh = null,
+  navigate = null,
   targetRecommendationId = null,
 }) {
   const meta = categoryMeta(item.category)
@@ -335,7 +344,7 @@ function buildDetail({
       ),
     ),
     h('div', { class: 'place-hero-art', 'aria-hidden': 'true' },
-      h('span', { class: 'hero-glyph' }, item.name.slice(0, 1)),
+      h('span', { class: 'hero-glyph' }, firstGlyph(item.name)),
       icon(meta.icon, 110),
       h('span', { class: 'place-hero-art-label' }, meta.short),
     ),
@@ -363,32 +372,57 @@ function buildDetail({
     ),
   )
 
-  const voteButtons = []
-  let voteBusy = false
+  const actionButtons = []
+  let actionBusy = false
   const legacyVoteCount = (item.legacyLikes ?? 0) + (item.legacyDislikes ?? 0)
 
-  async function submitVote(recommendationId, value, recommendationLabel) {
-    if (voteBusy) return
-    voteBusy = true
-    for (const node of voteButtons) node.disabled = true
+  async function runInteraction(action, fallbackError) {
+    if (actionBusy) return
+    actionBusy = true
+    for (const node of actionButtons) node.disabled = true
     try {
-      const result = await api.voteRecommendation(recommendationId, value)
-      if (result.value === 0) toast('已取消你的评价')
-      else toast(`「${recommendationLabel}」已评价为「${result.value === 1 ? '夯' : '拉'}」`)
+      await action()
       await onRefresh?.()
     } catch (error) {
-      if (error?.status === 401) {
-        toast('先登录再评价', { tone: 'info' })
-        window.location.assign('/workspace')
-        return
-      }
-      toast(error?.message || '评价失败，请稍后再试', { tone: 'danger' })
+      toast(error?.message || fallbackError, { tone: 'danger' })
     } finally {
-      voteBusy = false
-      for (const node of voteButtons) {
+      actionBusy = false
+      for (const node of actionButtons) {
         if (node.isConnected) node.disabled = false
       }
     }
+  }
+
+  function submitCheckin() {
+    return runInteraction(async () => {
+      const result = await api.checkinShop(item.id)
+      toast(result.checkedIn ? '打卡成功' : '已取消打卡')
+    }, '打卡失败，请稍后再试')
+  }
+
+  function submitVote(recommendationId, value, recommendationLabel) {
+    return runInteraction(async () => {
+      const result = await api.voteRecommendation(recommendationId, value)
+      if (result.value === 0) toast('已取消你的评价')
+      else toast(`「${recommendationLabel}」已评价为「${result.value === 1 ? '夯' : '拉'}」`)
+    }, '评价失败，请稍后再试')
+  }
+
+  function checkinRow() {
+    const selected = Boolean(item.checkedIn)
+    const button = h('button', {
+      class: `btn btn-soft vote-button vote-button--checkin${selected ? ' is-active' : ''}`,
+      type: 'button',
+      'data-checkin': '1',
+      'aria-pressed': selected ? 'true' : 'false',
+      title: '无需登录即可打卡；一人一店一次，可取消',
+      onclick: () => submitCheckin(),
+    }, icon('check', 16), selected ? '已打卡' : '去过打卡')
+    actionButtons.push(button)
+    return h('div', { class: 'vote-row' },
+      button,
+      h('span', { class: 'vote-note' }, '免登录即可打卡与给推荐点夯/拉；一人一店一次去过打卡，可随时取消'),
+    )
   }
 
   function recommendationVoteButton(recommendation, value, label) {
@@ -402,10 +436,10 @@ function buildDetail({
       'data-vote': String(value),
       'aria-pressed': active ? 'true' : 'false',
       'aria-label': `${label}：${name}${count > 0 ? ` ${formatNumber(count)}` : ''}${active ? '，已选' : ''}`,
-      title: '登录后评价这道推荐；一人一道一票，可改选或取消',
+      title: '无需登录即可评价这道推荐；一人一道一票，可改选或取消',
       onclick: () => submitVote(recommendation.id, value, label),
     }, icon(value === 1 ? 'thumbsUp' : 'thumbsDown', 15), name, count > 0 ? h('span', { class: 'vote-count' }, formatNumber(count)) : null)
-    voteButtons.push(button)
+    actionButtons.push(button)
     return button
   }
 
@@ -423,13 +457,14 @@ function buildDetail({
       h('div', { class: 'detail-stat' }, h('strong', {}, formatNumber(feedback.negative)), h('span', {}, '拉')),
       h('div', { class: 'detail-stat' }, h('strong', {}, formatNumber(feedback.checkins)), h('span', {}, '打卡')),
     ),
-    h('p', { class: 'detail-hint' }, '夯 = 原表点赞 + 原表夯 + 网站夯；拉 = 原表拉 + 网站拉；打卡 = 夯 + 拉。'),
+    h('p', { class: 'detail-hint' }, '夯 = 原表点赞 + 原表夯 + 网站夯；拉 = 原表拉 + 网站拉；打卡 = 夯 + 拉 + 网站去过打卡。'),
     h('p', { class: 'detail-hint' }, multi
-      ? '整店合计 = 各条推荐的夯/拉相加；在下方每条推荐上单独评价。'
-      : '直接在这条推荐上点夯或拉。'),
+      ? '整店合计 = 各条推荐的夯/拉相加再计入独立去过打卡；每条推荐可单独评价。'
+      : '可以直接点击「去过打卡」，或在推荐记录上点夯/拉。'),
     legacyVoteCount > 0
       ? h('p', { class: 'detail-hint' }, `整店合计里包含早期整店票：夯 ${formatNumber(item.legacyLikes ?? 0)} · 拉 ${formatNumber(item.legacyDislikes ?? 0)}`)
       : null,
+    item.recommendationCount > 0 ? checkinRow() : null,
   )
 
   const reviewCard = createReviewCard({
@@ -440,12 +475,13 @@ function buildDetail({
     viewer,
     reviewDraft,
     onRefresh,
+    navigate,
   })
 
   const recommendationSection = recommendations.length
     ? h('section', { class: 'detail-card recommendation-section' },
       h('h2', { class: 'detail-card-title' }, multi ? `${recommendations.length} 条推荐` : '推荐记录'),
-      h('p', { class: 'detail-hint recommendation-intro' }, '每条推荐单独评价；一人一道一票，可改选或取消。'),
+      h('p', { class: 'detail-hint recommendation-intro' }, '每条推荐可免登录单独评价；一人一道一票，可改选或取消。'),
       h('div', { class: 'rec-list' },
         ...recommendations.map((recommendation) => {
           const recommendationName = headlineExtra({
@@ -499,28 +535,44 @@ export function render(container, ctx) {
   pageRoot.append(content)
 
   let controller = null
+  let cleanupAbort = null
   let focusedTarget = false
   const reviewDraft = { text: '', dirty: false }
   const targetRecommendationId = new URLSearchParams(ctx.search).get('rec')
 
-  async function load({ silent = false } = {}) {
+  ctx.signal.addEventListener('abort', () => {
+    cleanupAbort?.()
+    cleanupAbort = null
     controller?.abort()
-    controller = new AbortController()
-    if (ctx.signal.aborted) controller.abort()
-    else ctx.signal.addEventListener('abort', () => controller.abort(), { once: true })
+  }, { once: true })
+
+  async function load({ silent = false } = {}) {
+    cleanupAbort?.()
+    cleanupAbort = null
+    controller?.abort()
+    const local = new AbortController()
+    controller = local
+    const onParentAbort = () => local.abort()
+    if (ctx.signal.aborted) {
+      local.abort()
+    } else {
+      ctx.signal.addEventListener('abort', onParentAbort, { once: true })
+      cleanupAbort = () => ctx.signal.removeEventListener('abort', onParentAbort)
+    }
     if (!silent) setChildren(content, detailSkeleton())
     try {
       const [result, viewer] = await Promise.all([
-        api.item(ctx.params.id, { signal: controller.signal }),
+        api.item(ctx.params.id, { signal: local.signal }),
         refreshSession().catch(() => null),
       ])
-      if (controller.signal.aborted) return
+      if (local.signal.aborted) return
       ctx.setTitle(`${result.item.name} · 深圳焚诀`)
       setChildren(content, buildDetail({
         ...result,
         viewer,
         reviewDraft,
         targetRecommendationId,
+        navigate: ctx.navigate,
         onRefresh: () => load({ silent: true }),
       }))
       ctx.markReady?.()
@@ -538,9 +590,9 @@ export function render(container, ctx) {
         }
       }
     } catch (error) {
-      if (isAbortError(error) || controller.signal.aborted) return
+      if (isAbortError(error) || local.signal.aborted) return
       if (silent) {
-        toast('评价已提交，但刷新失败，请手动刷新页面。', { tone: 'info' })
+        toast('操作已提交，但刷新失败，请手动刷新页面。', { tone: 'info' })
         return
       }
       if (error?.status === 404) {
@@ -560,6 +612,12 @@ export function render(container, ctx) {
         onRetry: () => { load() },
       }))
       ctx.markReady?.()
+    } finally {
+      ctx.signal.removeEventListener('abort', onParentAbort)
+      if (controller === local) {
+        controller = null
+        cleanupAbort = null
+      }
     }
   }
 

@@ -1,8 +1,10 @@
 import { api } from './api.js'
+import { isAbortError } from './lib/dom.js'
 
 let currentUser = null
 let currentLoaded = false
 let pending = null
+let sessionVersion = 0
 const listeners = new Set()
 
 const ROLE_LABELS = {
@@ -39,31 +41,37 @@ function setUser(user) {
   }
 }
 
-export async function refreshSession() {
-  if (pending) return pending
-  pending = (async () => {
-    try {
-      const result = await api.me()
-      setUser(result.user ?? null)
-      return currentUser
-    } catch (error) {
-      if (error?.name === 'AbortError') throw error
-      setUser(null)
-      return null
-    } finally {
-      pending = null
-    }
-  })()
-  return pending
+export async function refreshSession({ throwOnError = false } = {}) {
+  if (!pending) {
+    const startVersion = sessionVersion
+    pending = (async () => {
+      try {
+        const result = await api.me()
+        if (startVersion !== sessionVersion) return currentUser
+        setUser(result.user ?? null)
+        return currentUser
+      } finally {
+        pending = null
+      }
+    })()
+  }
+  try {
+    return await pending
+  } catch (error) {
+    if (isAbortError(error) || throwOnError) throw error
+    return currentUser
+  }
 }
 
 export async function loginWithInvite(code) {
   const result = await api.login(code)
+  sessionVersion += 1
   setUser(result.user ?? null)
   return currentUser
 }
 
 export async function logout() {
   await api.logout()
+  sessionVersion += 1
   setUser(null)
 }

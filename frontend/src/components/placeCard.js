@@ -1,13 +1,13 @@
 import { h } from '../lib/dom.js'
 import { icon } from '../lib/icons.js'
-import { categoryMeta, formatNumber, headlineExtra } from '../lib/format.js'
+import { categoryMeta, firstGlyph, formatNumber, headlineExtra } from '../lib/format.js'
 import { feedbackTotals, recommendationFeedback } from '../lib/feedback.js'
 import { highlightParts } from '../lib/highlight.js'
 
 function placeCover(item) {
   const meta = categoryMeta(item.category)
   return h('div', { class: 'place-cover', 'aria-hidden': 'true', dataset: { category: item.category } },
-    h('span', { class: 'cover-glyph' }, item.name.slice(0, 1)),
+    h('span', { class: 'cover-glyph' }, firstGlyph(item.name)),
     h('span', { class: 'cover-icon' }, icon(meta.icon, 60)),
     h('span', { class: 'cover-badge cover-badge--category' }, meta.short),
     item.district
@@ -26,7 +26,7 @@ function placeStats(item, { scoped = false } = {}) {
     parts.push(h('span', { class: 'place-stat place-stat--bad', title: '拉（不推荐）' }, `拉 ${formatNumber(feedback.negative)}`))
   }
   if (feedback.checkins > 0) {
-    parts.push(h('span', { class: 'place-stat', title: '打卡（夯 + 拉）' }, `打卡 ${formatNumber(feedback.checkins)}`))
+    parts.push(h('span', { class: 'place-stat', title: '打卡（夯 + 拉 + 网站去过打卡）' }, `打卡 ${formatNumber(feedback.checkins)}`))
   }
   return parts.length
     ? h('span', { class: 'place-stats', title: scoped ? '整店合计：所有推荐与网站评价相加' : null },

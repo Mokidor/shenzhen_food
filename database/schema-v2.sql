@@ -149,6 +149,7 @@ CREATE TABLE submissions (
 
 CREATE INDEX idx_submissions_status ON submissions(status, created_at);
 CREATE INDEX idx_submissions_submitter ON submissions(submitter_user_id, created_at);
+CREATE INDEX idx_submissions_submitter_status ON submissions(submitter_user_id, status);
 
 -- ---------------------------------------------------------------------------
 -- Content: shops and contribution records
@@ -226,7 +227,7 @@ CREATE TABLE recommendations (
 CREATE INDEX idx_recommendations_shop ON recommendations(shop_id, status);
 CREATE INDEX idx_recommendations_user ON recommendations(user_id);
 CREATE UNIQUE INDEX ux_recommendations_sheet_row
-  ON recommendations(source_tab, source_row) WHERE origin = 'sheet';
+  ON recommendations(source_tab, source_row) WHERE origin = 'sheet' AND status = 'published';
 
 -- Negative/avoidance reports. A report targets a concrete shop (shop_id), a
 -- brand, or an area-wide advisory. Brand/area reports are blacklist-only and
@@ -266,7 +267,7 @@ CREATE INDEX idx_reports_shop ON reports(shop_id, status);
 CREATE INDEX idx_reports_target ON reports(target_kind, target_normalized);
 CREATE INDEX idx_reports_reporter ON reports(reporter_user_id);
 CREATE UNIQUE INDEX ux_reports_sheet_row
-  ON reports(source_tab, source_row) WHERE origin = 'sheet';
+  ON reports(source_tab, source_row) WHERE origin = 'sheet' AND status = 'published';
 
 -- One live evaluation per logged-in user per recommendation: 1 = 夯, -1 = 拉.
 -- A shop with several recommended dishes can collect one vote for each dish;
@@ -281,6 +282,19 @@ CREATE TABLE recommendation_votes (
 );
 
 CREATE INDEX idx_recommendation_votes_recommendation ON recommendation_votes(recommendation_id);
+CREATE INDEX idx_recommendation_votes_rec_value ON recommendation_votes(recommendation_id, value);
+
+-- One live evaluation per anonymous visitor (SHA-256 of signed szms_guest
+-- cookie) per recommendation: 1 = 夯, -1 = 拉.
+CREATE TABLE guest_recommendation_votes (
+  guest_hash TEXT NOT NULL,
+  recommendation_id TEXT NOT NULL REFERENCES recommendations(id) ON DELETE CASCADE,
+  value INTEGER NOT NULL DEFAULT 1 CHECK (value IN (-1, 1)),
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (guest_hash, recommendation_id)
+);
+
+CREATE INDEX idx_guest_recommendation_votes_rec ON guest_recommendation_votes(recommendation_id, value);
 
 -- Shop-level votes captured before per-recommendation voting. They could not
 -- be attributed to one specific dish and stay read-only; new votes never
@@ -294,6 +308,22 @@ CREATE TABLE legacy_shop_votes (
 );
 
 CREATE INDEX idx_legacy_shop_votes_shop ON legacy_shop_votes(shop_id);
+CREATE INDEX idx_legacy_shop_votes_shop_value ON legacy_shop_votes(shop_id, value);
+
+-- One live independent check-in per actor (logged-in user or anonymous visitor) per shop.
+-- actor_key is 'user:<user_id>' (with user_id set) or 'guest:<sha256>' (with user_id NULL).
+CREATE TABLE shop_checkins (
+  actor_key TEXT NOT NULL,
+  shop_id TEXT NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
+  user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (actor_key, shop_id),
+  CHECK ((user_id IS NOT NULL AND actor_key = 'user:' || user_id)
+      OR (user_id IS NULL AND SUBSTR(actor_key, 1, 6) = 'guest:' AND LENGTH(actor_key) > 6))
+);
+
+CREATE INDEX idx_shop_checkins_shop ON shop_checkins(shop_id);
+CREATE INDEX idx_shop_checkins_user ON shop_checkins(user_id);
 
 -- One public text review per logged-in user per shop. Reviews appear
 -- immediately; owners can edit/withdraw them and admins can hide them.
@@ -409,8 +439,8 @@ CREATE INDEX idx_about_notes_kind ON about_notes(kind, position);
 -- Read models
 -- ---------------------------------------------------------------------------
 
--- Store-level counts. Source likes and site likes stay distinguishable; the
--- UI can show a total and still explain where it came from.
+-- Store-level counts. Source likes, site likes (logged-in + guest + legacy),
+-- and independent site check-ins stay distinguishable.
 CREATE VIEW shop_stats AS
 SELECT
   s.id AS shop_id,
@@ -428,17 +458,25 @@ SELECT
   (SELECT COUNT(*) FROM recommendation_votes rv
     JOIN recommendations r ON r.id = rv.recommendation_id
     WHERE r.shop_id = s.id AND r.status = 'published' AND rv.value = 1)
+  + (SELECT COUNT(*) FROM guest_recommendation_votes grv
+    JOIN recommendations r ON r.id = grv.recommendation_id
+    WHERE r.shop_id = s.id AND r.status = 'published' AND grv.value = 1)
   + (SELECT COUNT(*) FROM legacy_shop_votes lv
     WHERE lv.shop_id = s.id AND lv.value = 1) AS site_like_count,
   (SELECT COUNT(*) FROM recommendation_votes rv
     JOIN recommendations r ON r.id = rv.recommendation_id
     WHERE r.shop_id = s.id AND r.status = 'published' AND rv.value = -1)
+  + (SELECT COUNT(*) FROM guest_recommendation_votes grv
+    JOIN recommendations r ON r.id = grv.recommendation_id
+    WHERE r.shop_id = s.id AND r.status = 'published' AND grv.value = -1)
   + (SELECT COUNT(*) FROM legacy_shop_votes lv
     WHERE lv.shop_id = s.id AND lv.value = -1) AS site_dislike_count,
   (SELECT COUNT(*) FROM legacy_shop_votes lv
     WHERE lv.shop_id = s.id AND lv.value = 1) AS legacy_like_count,
   (SELECT COUNT(*) FROM legacy_shop_votes lv
     WHERE lv.shop_id = s.id AND lv.value = -1) AS legacy_dislike_count,
+  (SELECT COUNT(*) FROM shop_checkins sc
+    WHERE sc.shop_id = s.id) AS site_checkin_count,
   (SELECT COALESCE(SUM(r.source_likes_sheet + r.source_likes_log), 0)
     FROM recommendations r
     WHERE r.shop_id = s.id AND r.status = 'published') AS source_like_count,

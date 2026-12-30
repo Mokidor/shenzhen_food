@@ -1,6 +1,7 @@
 const SHENZHEN_CENTER = { mc: '12697005.691847,2560328.6694923', cityCode: '340' }
+const OUTSIDE_FALLBACK_CENTER = { mc: SHENZHEN_CENTER.mc, cityCode: null }
 const OUTSIDE_SHENZHEN = new Set(['深圳市外', '深汕合作区'])
-const EXPLICIT_BAIDU_LINK = /https?:\/\/(?:j\.)?map\.baidu\.com\/[^\s]+/i
+const EXPLICIT_BAIDU_LINK = /https?:\/\/(?:j\.)?map\.baidu\.com\/[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+/i
 
 // The map page's map center uses Baidu Mercator (BD09MC) coordinates.
 // Passing lng/lat here puts the map near (0,0); the search panel still finds
@@ -16,24 +17,37 @@ const CITY_CENTERS = [
 ]
 const SHANWEI_CENTER = { mc: '12805966.577137,2592571.768588', cityCode: null }
 
+function extractExplicitBaiduLink(address) {
+  const matched = String(address ?? '').match(EXPLICIT_BAIDU_LINK)?.[0]
+  if (!matched) return null
+  const trimmed = matched.replace(/[),.;!?]+$/, '')
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    return parsed.href
+  } catch {
+    return null
+  }
+}
+
 function centerFor(item) {
   if (item?.district === '深汕合作区') return SHANWEI_CENTER
   if (OUTSIDE_SHENZHEN.has(item?.district)) {
     const address = String(item?.address ?? '')
     const city = CITY_CENTERS.find(([needle]) => address.includes(needle))
-    return city ? city[1] : SHENZHEN_CENTER
+    return city ? city[1] : OUTSIDE_FALLBACK_CENTER
   }
   return SHENZHEN_CENTER
 }
 
 export function hasExplicitMapLink(item) {
-  return EXPLICIT_BAIDU_LINK.test(String(item?.address ?? ''))
+  return Boolean(extractExplicitBaiduLink(item?.address))
 }
 
 export function getMapQuery(item) {
   const address = String(item?.address ?? '')
   const cleanAddress = address
-    .replace(/https?:\/\/\S+/g, ' ')
+    .replace(/https?:\/\/[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
   return [item?.name, cleanAddress].filter(Boolean).join(' ').trim()
@@ -49,7 +63,8 @@ export function getMapCityCode(item) {
  * The city-center URL stays available as the backend's failure fallback.
  */
 export function buildMapHref(item) {
-  if (hasExplicitMapLink(item)) return buildMapLink(item)
+  const explicit = extractExplicitBaiduLink(item?.address)
+  if (explicit) return explicit
   if (item?.id) return `/go/map/${encodeURIComponent(item.id)}`
   return buildMapLink(item)
 }
@@ -59,8 +74,7 @@ export function buildMapHref(item) {
  * cannot resolve the first search result.
  */
 export function buildMapLink(item) {
-  const address = String(item?.address ?? '')
-  const explicit = address.match(EXPLICIT_BAIDU_LINK)?.[0]
+  const explicit = extractExplicitBaiduLink(item?.address)
   if (explicit) return explicit
 
   const query = getMapQuery(item)
@@ -74,11 +88,18 @@ export function buildMapLink(item) {
  * circle that the place-search API's `location` parameter draws.
  */
 export function buildCenteredMapLink(item, place) {
+  const rawX = place?.x
+  const rawY = place?.y
+  if (rawX === null || rawX === undefined || rawX === '' || rawY === null || rawY === undefined || rawY === '') {
+    return buildMapLink(item)
+  }
+  const x = Number(rawX)
+  const y = Number(rawY)
+  if (!Number.isFinite(x) || !Number.isFinite(y) || (x === 0 && y === 0)) {
+    return buildMapLink(item)
+  }
   const query = getMapQuery(item)
   const center = centerFor(item)
-  const x = Number(place?.x)
-  const y = Number(place?.y)
-  if (!Number.isFinite(x) || !Number.isFinite(y)) return buildMapLink(item)
   const searchState = encodeURIComponent(`s&wd=${query}${center.cityCode ? `&c=${center.cityCode}` : ''}`)
   return `https://map.baidu.com/?newmap=1&l=17&c=${x},${y}&s=${searchState}`
 }

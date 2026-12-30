@@ -2,18 +2,18 @@
  * Build the v2 runtime database from the source snapshot.
  *
  * Source rows are still normalized by build-db.mjs (kept as the legacy
- * snapshot builder), then split into canonical shops, recommendation rows and
- * reports. This builder is for the source-only stage: it refuses to overwrite
- * a database that already contains community/user data.
+ * snapshot builder), then split into canonical shops (including upstream
+ * BRAND_ALIASES merged stubs), recommendation rows and reports. This builder
+ * refuses to overwrite a database that already contains community/user/guest data.
  */
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 
 import { buildDatabase } from './build-db.mjs'
+import { BRAND_ALIASES, canonicalSourceContentJson } from '../lib/sheet-normalize.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const DEFAULT_SOURCE = resolve(HERE, '../source/sheet-data.json')
@@ -27,13 +27,24 @@ const BROAD_REPORT_PREFIXES = [
   ['地铁站所有', 'area'],
 ]
 
-// Confirmed brand aliases. Keys are v1 normalized_name values. The old alias
-// shop is kept as a merged stub so existing links still resolve, while its
-// recommendations move to the canonical shop.
-const BRAND_ALIASES = new Map([
-  ['1点点', { name: '一点点', normalized: '一点点' }],
-  ['瑞星咖啡', { name: '瑞幸咖啡', normalized: '瑞幸咖啡' }],
-])
+const COMMUNITY_TABLES = [
+  'users',
+  'invite_codes',
+  'auth_identities',
+  'oauth_states',
+  'sessions',
+  'submissions',
+  'recommendation_votes',
+  'guest_recommendation_votes',
+  'legacy_shop_votes',
+  'votes',
+  'guest_votes',
+  'shop_checkins',
+  'shop_reviews',
+  'source_commenter_accounts',
+  'source_reviews',
+  'moderation_log',
+]
 
 function normalizeText(value) {
   return String(value ?? '').normalize('NFKC').toLowerCase()
@@ -55,34 +66,51 @@ function reportTargetKind(warning) {
   return 'shop'
 }
 
-function hasCommunityData(dbPath) {
+/**
+ * Fail-closed check for existing community, user-origin, or guest interaction
+ * data. Only empty or provably non-SQLite files are treated as replaceable;
+ * lock conflicts (`SQLITE_BUSY`) and I/O errors are rethrown so a live DB is
+ * never silently destroyed.
+ */
+export function hasCommunityData(dbPath) {
   if (!existsSync(dbPath)) return false
+  const stats = statSync(dbPath)
+  if (stats.size === 0) return false
+
   let db
   try {
     db = new DatabaseSync(dbPath, { readOnly: true })
+    db.exec('PRAGMA busy_timeout = 5000')
     const tables = new Set(
       db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row.name),
     )
-    for (const table of ['users', 'invite_codes', 'auth_identities', 'oauth_states', 'sessions', 'submissions', 'recommendation_votes', 'legacy_shop_votes', 'votes', 'shop_reviews', 'source_commenter_accounts', 'source_reviews', 'moderation_log']) {
-      if (tables.has(table) && db.prepare(`SELECT 1 FROM "${table}" LIMIT 1`).get() !== undefined) return true
+    for (const table of COMMUNITY_TABLES) {
+      if (tables.has(table) && db.prepare(`SELECT 1 FROM "${table}" LIMIT 1`).get() !== undefined) {
+        return true
+      }
     }
     for (const table of ['shops', 'recommendations', 'reports']) {
       if (!tables.has(table)) continue
+      const cols = db.prepare(`PRAGMA table_info("${table}")`).all().map((col) => col.name)
+      if (!cols.includes('origin')) continue
       const row = db.prepare(`SELECT 1 FROM "${table}" WHERE origin IN ('user', 'admin') LIMIT 1`).get()
       if (row !== undefined) return true
     }
     return false
-  } catch {
-    // A malformed/non-v2 file is not writable community data; the caller can
-    // replace it with a fresh source build.
-    return false
+  } catch (error) {
+    const message = String(error?.message ?? '')
+    const code = String(error?.errcode ?? error?.code ?? '')
+    if (/file is not a database|not a database/i.test(message) || code === '26' || code === 'SQLITE_NOTADB') {
+      return false
+    }
+    throw new Error(`无法检查目标数据库是否包含社区数据（已拒绝覆盖以保护数据）：${message}`, { cause: error })
   } finally {
     try { db?.close() } catch { /* ignore */ }
   }
 }
 
 /**
- * @param {{sourcePath?: string, schemaPath?: string, dbPath?: string}} options
+ * @param {{sourcePath?: string, schemaPath?: string, dbPath?: string, allowMissingTabs?: boolean}} options
  */
 export function buildV2Database(options = {}) {
   const sourcePath = resolve(options.sourcePath ?? DEFAULT_SOURCE)
@@ -91,7 +119,7 @@ export function buildV2Database(options = {}) {
 
   if (hasCommunityData(dbPath)) {
     throw new Error(
-      '目标数据库已经包含用户/社区数据，不能用 build-v2 整库重建；请改用后续的阶段 B 导入/升级流程。',
+      '目标数据库已经包含用户/社区数据，不能用 build-v2 整库重建；请改用 pnpm sync:db（database/scripts/import-source.mjs）执行增量同步。',
     )
   }
 
@@ -101,17 +129,23 @@ export function buildV2Database(options = {}) {
   const shadowPath = join(stagingDir, 'v2.sqlite')
   let legacy = null
   let shadow = null
+  let inTransaction = false
 
   try {
-    buildDatabase({ sourcePath, schemaPath: DEFAULT_LEGACY_SCHEMA, dbPath: legacyPath })
+    buildDatabase({
+      sourcePath,
+      schemaPath: DEFAULT_LEGACY_SCHEMA,
+      dbPath: legacyPath,
+      allowMissingTabs: options.allowMissingTabs,
+    })
     legacy = new DatabaseSync(legacyPath, { readOnly: true })
     shadow = new DatabaseSync(shadowPath)
     shadow.exec(readFileSync(schemaPath, 'utf8'))
     shadow.exec('BEGIN IMMEDIATE')
+    inTransaction = true
 
     const importedAt = new Date().toISOString()
 
-    // Copy source tables whose shape survives unchanged.
     for (const row of legacy.prepare('SELECT key, value FROM app_meta').all()) {
       shadow.prepare('INSERT OR REPLACE INTO app_meta(key, value) VALUES (?, ?)').run(row.key, row.value)
     }
@@ -388,25 +422,50 @@ export function buildV2Database(options = {}) {
       )
     }
 
+    const contentHash = createHash('sha256')
+      .update(canonicalSourceContentJson({
+        appMeta: shadow.prepare('SELECT key, value FROM app_meta').all(),
+        categories: shadow.prepare('SELECT key, label, description, sort_order FROM categories').all(),
+        districts: shadow.prepare('SELECT name, sort_order, kind FROM districts').all(),
+        sourceTabs: shadow.prepare('SELECT id, name, kind, cells, rows FROM source_tabs').all(),
+        tips: shadow.prepare('SELECT id, source_row, method, name, icon, example, description, raw FROM tips').all(),
+        actions: shadow.prepare('SELECT id, store, action, district, source_row, matched_place_id, raw FROM actions').all(),
+        likesEntries: shadow.prepare('SELECT id, name, normalized_name, district, likes, source_row FROM likes_entries').all(),
+        aboutNotes: shadow.prepare('SELECT id, kind, position, payload FROM about_notes').all(),
+        shops: shadow.prepare('SELECT * FROM shops').all(),
+        recommendations: shadow.prepare('SELECT * FROM recommendations').all(),
+        reports: shadow.prepare('SELECT * FROM reports').all(),
+      }))
+      .digest('hex')
+    shadow.prepare("INSERT OR REPLACE INTO app_meta(key, value) VALUES ('source_content_hash', ?)").run(contentHash)
+
     shadow.exec('COMMIT')
+    inTransaction = false
     shadow.close()
     shadow = null
     legacy.close()
     legacy = null
 
-    // Replace the target only after the shadow database is complete and valid.
-    if (existsSync(dbPath)) rmSync(dbPath, { force: true })
+    // Atomically replace the target only after the shadow database is complete and valid.
     rmSync(`${dbPath}-wal`, { force: true })
     rmSync(`${dbPath}-shm`, { force: true })
     renameSync(shadowPath, dbPath)
 
     return {
       shops: shopsByGroup.size + specificWarningGroups.size,
+      totalShops: shopsByGroup.size + specificWarningGroups.size + aliasShops.size,
+      aliasStubShops: aliasShops.size,
       recommendations: places.length,
       reports: warnings.length,
       blackOnlyShops: specificWarningGroups.size,
       brandShops: [...shopsByGroup.values()].filter((group) => group.brandLevel).length,
+      contentHash,
     }
+  } catch (error) {
+    if (inTransaction) {
+      try { shadow?.exec('ROLLBACK') } catch { /* ignore */ }
+    }
+    throw error
   } finally {
     try { shadow?.close() } catch { /* ignore */ }
     try { legacy?.close() } catch { /* ignore */ }
@@ -418,7 +477,8 @@ const invokedDirectly = process.argv[1] && resolve(process.argv[1]) === fileURLT
 if (invokedDirectly) {
   const result = buildV2Database()
   console.log('已构建 v2 数据库：')
-  console.log(`  shops=${result.shops} (brand=${result.brandShops}, blackOnly=${result.blackOnlyShops})`)
+  console.log(`  shops=${result.shops} (active, brand=${result.brandShops}, blackOnly=${result.blackOnlyShops}, mergedAlias=${result.aliasStubShops})`)
   console.log(`  recommendations=${result.recommendations} reports=${result.reports}`)
+  console.log(`  contentHash=${result.contentHash}`)
   console.log(`  file=${DEFAULT_DATABASE}`)
 }

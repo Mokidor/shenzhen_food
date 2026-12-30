@@ -1,0 +1,149 @@
+name: Sync Tencent Docs to Cloudflare D1
+
+on:
+  schedule:
+    # Poll every 6 hours (Tencent Docs has no official webhook push mechanism).
+    # Recommended primary auto-sync channel for Cloudflare Workers Free & Pages.
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Force D1 sync even if content hash is unchanged'
+        required: false
+        type: boolean
+        default: false
+      doc_id:
+        description: 'Override Tencent Docs ID (defaults to SZMS_SYNC_DOC_ID or DR1h3c3drWVZIUkN3)'
+        required: false
+        type: string
+        default: ''
+
+concurrency:
+  group: sync-tencent-sheet-d1
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      WRANGLER_VERSION: '4.177.0'
+      D1_DATABASE_NAME: ${{ vars.D1_DATABASE_NAME || 'szms-db' }}
+      R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME || '' }}
+      SZMS_SYNC_DOC_ID: ${{ inputs.doc_id || vars.SZMS_SYNC_DOC_ID || 'DR1h3c3drWVZIUkN3' }}
+      FORCE_SYNC: ${{ inputs.force && 'true' || 'false' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@39370e3970a6d050c480ffad7ff0ed4d3fdee5af # v4.1.0
+        with:
+          node-version: '22'
+
+      - name: Verify Cloudflare credentials
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::error::Missing CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID repository secrets."
+            exit 1
+          fi
+
+      # Least privilege: TENCENT_DOCS_COOKIE is scoped strictly to this fetch step only.
+      - name: Fetch latest Tencent Docs snapshot
+        env:
+          TENCENT_DOCS_COOKIE: ${{ secrets.TENCENT_DOCS_COOKIE }}
+        run: |
+          node database/scripts/fetch-sheet.mjs "$SZMS_SYNC_DOC_ID"
+
+      - name: Compute normalized content hash and check remote D1 hash
+        id: check
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          LOCAL_HASH=$(node --input-type=module -e "
+            import { readFileSync } from 'node:fs';
+            import { normalizeSheetToV2 } from './database/lib/sheet-normalize.mjs';
+            const snap = JSON.parse(readFileSync('database/source/sheet-data.json', 'utf8'));
+            const norm = await normalizeSheetToV2(snap);
+            process.stdout.write(norm.contentHash);
+          ")
+          echo "local_hash=$LOCAL_HASH" >> "$GITHUB_OUTPUT"
+          echo "Local normalized content hash: $LOCAL_HASH"
+
+          REMOTE_JSON=$(npx --yes "wrangler@${WRANGLER_VERSION}" d1 execute "$D1_DATABASE_NAME" --remote --json --command "SELECT value FROM app_meta WHERE key = 'source_content_hash'")
+          REMOTE_HASH=$(node --input-type=module -e "
+            const parsed = JSON.parse(process.argv[1]);
+            const row = parsed?.[0]?.results?.[0];
+            process.stdout.write(row?.value ?? '');
+          " "$REMOTE_JSON")
+          echo "remote_hash=$REMOTE_HASH" >> "$GITHUB_OUTPUT"
+          echo "Remote D1 content hash: ${REMOTE_HASH:-<none>}"
+
+          if [ "$FORCE_SYNC" != "true" ] && [ -n "$REMOTE_HASH" ] && [ "$LOCAL_HASH" = "$REMOTE_HASH" ]; then
+            echo "should_sync=false" >> "$GITHUB_OUTPUT"
+            echo "Content hash unchanged; skipping D1 write (0 writes)."
+          else
+            echo "should_sync=true" >> "$GITHUB_OUTPUT"
+            echo "Content hash changed (or force=true); proceeding with idempotent D1 sync."
+          fi
+
+      - name: Export idempotent D1 incremental sync SQL
+        if: steps.check.outputs.should_sync == 'true'
+        run: |
+          node database/scripts/export-d1.mjs --source database/source/sheet-data.json --out database/data/d1-sync.sql
+
+      - name: Apply sync SQL to remote Cloudflare D1
+        if: steps.check.outputs.should_sync == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          npx --yes "wrangler@${WRANGLER_VERSION}" d1 execute "$D1_DATABASE_NAME" --remote --file=database/data/d1-sync.sql
+
+      - name: Record sync status metadata in remote D1
+        if: steps.check.outputs.should_sync == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          SYNC_TS=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          npx --yes "wrangler@${WRANGLER_VERSION}" d1 execute "$D1_DATABASE_NAME" --remote --command "INSERT INTO app_meta(key, value) VALUES ('last_sync_at', '$SYNC_TS'), ('last_sync_status', 'synced') ON CONFLICT(key) DO UPDATE SET value = excluded.value;"
+
+      - name: Archive snapshot to private Cloudflare R2 (optional)
+        if: steps.check.outputs.should_sync == 'true' && env.R2_BUCKET_NAME != ''
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          LOCAL_HASH: ${{ steps.check.outputs.local_hash }}
+        run: |
+          STAMP=$(date -u +"%Y%m%dT%H%M%SZ")
+          export SNAPSHOT_KEY="snapshots/sheet-${STAMP}.json"
+          npx --yes "wrangler@${WRANGLER_VERSION}" r2 object put "${R2_BUCKET_NAME}/${SNAPSHOT_KEY}" \
+            --file=database/source/sheet-data.json \
+            --content-type="application/json; charset=utf-8" \
+            --remote
+          node --input-type=module -e "
+            import { writeFileSync } from 'node:fs';
+            const now = new Date().toISOString();
+            writeFileSync('/tmp/latest-meta.json', JSON.stringify({
+              docId: process.env.SZMS_SYNC_DOC_ID,
+              sourceContentHash: process.env.LOCAL_HASH,
+              lastCheckedAt: now,
+              lastSyncedAt: now,
+              lastStatus: 'synced',
+              lastError: null,
+              snapshotKey: process.env.SNAPSHOT_KEY,
+            }));
+          "
+          npx --yes "wrangler@${WRANGLER_VERSION}" r2 object put "${R2_BUCKET_NAME}/snapshots/latest-meta.json" \
+            --file=/tmp/latest-meta.json \
+            --content-type="application/json; charset=utf-8" \
+            --remote
+          rm -f /tmp/latest-meta.json
