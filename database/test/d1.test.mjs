@@ -50,7 +50,6 @@ import {
 import { D1_MAX_STATEMENT_BYTES, sqlLiteral, utf8ByteLength } from '../lib/sql-format.mjs'
 import { createCommunityStore } from '../../backend/src/community.mjs'
 
-const schemaV2Path = fileURLToPath(new URL('../schema-v2.sql', import.meta.url))
 const d1InitPath = fileURLToPath(new URL('../d1/0001_init.sql', import.meta.url))
 const fixturePath = fileURLToPath(new URL('./fixtures/minimal-sheet.json', import.meta.url))
 const liveSourcePath = fileURLToPath(new URL('../source/sheet-data.json', import.meta.url))
@@ -200,20 +199,21 @@ function assertNormalizedMatchesSqlite(normalized, db) {
   )
 }
 
-test('d1/0001_init.sql has no PRAGMA/BEGIN/COMMIT, is idempotent, and matches schema-v2.sql 1:1 (25 tables + 2 views)', () => {
+test('d1/0001_init.sql is the single v2 schema source of truth (25 tables + 2 views, no PRAGMA/BEGIN/COMMIT, idempotent)', () => {
   const d1Sql = readFileSync(d1InitPath, 'utf8')
-  const v2Sql = readFileSync(schemaV2Path, 'utf8')
 
+  assert.equal(existsSync(fileURLToPath(new URL('../schema-v2.sql', import.meta.url))), false, 'duplicate schema-v2.sql must not exist')
   assert.ok(!/^\s*PRAGMA\b/im.test(d1Sql), '0001_init.sql must not contain PRAGMA statements')
   assert.ok(!/^\s*(?:BEGIN|COMMIT|ROLLBACK)\b/im.test(d1Sql), '0001_init.sql must not contain transaction statements')
 
   const d1Meta = inspectSchema(d1Sql)
-  const v2Meta = inspectSchema(v2Sql)
   assert.equal(d1Meta.tables.length, 25)
-  assert.deepEqual(d1Meta.tables, v2Meta.tables)
-  assert.deepEqual(d1Meta.columns, v2Meta.columns)
-  assert.deepEqual(d1Meta.views, v2Meta.views)
-  assert.deepEqual(d1Meta.indexes, v2Meta.indexes)
+  assert.deepEqual(d1Meta.tables, [...TABLE_INSERT_ORDER].sort())
+  assert.deepEqual(d1Meta.views, ['shop_stats', 'user_contribution_stats'])
+  assert.ok(d1Meta.indexes.includes('idx_guest_recommendation_votes_rec'))
+  assert.ok(d1Meta.indexes.includes('idx_shop_checkins_shop'))
+  assert.ok(d1Meta.indexes.includes('ux_recommendations_sheet_row'))
+  assert.ok(d1Meta.indexes.includes('ux_reports_sheet_row'))
 
   const d1Dir = fileURLToPath(new URL('../d1', import.meta.url))
   const entries = readdirSync(d1Dir)
@@ -484,6 +484,14 @@ test('backup-format.mjs and d1-backup.mjs round-trip all 25 tables including mer
 
     const restored = await restoreBackupToSqlite(payload, restoredLocalPath)
     assert.equal(restored.tablesSha256, payload.integrity.tablesSha256)
+    const checkWal = new DatabaseSync(restoredLocalPath, { readOnly: true })
+    try {
+      assert.equal(checkWal.prepare('PRAGMA journal_mode').get().journal_mode, 'wal')
+    } finally {
+      checkWal.close()
+    }
+    const { extractInitStatements } = await import('../scripts/_sqlite.mjs')
+    assert.throws(() => extractInitStatements(['nonexistent_table_xyz']), /未找到以下 DDL 对象.*nonexistent_table_xyz/)
     const reExportedLocal = await exportSqliteToBackupPayload(restoredLocalPath)
     assert.equal(reExportedLocal.integrity.tablesSha256, payload.integrity.tablesSha256)
 
@@ -623,8 +631,8 @@ test('migrate-all.mjs upgrades a legacy pre-d038e1e local VPS DB in one step wit
     upgraded.close()
 
     const crlfSchema = join(dir, 'crlf-schema.sql')
-    writeFileSync(crlfSchema, readFileSync(schemaV2Path, 'utf8').replace(/\n/g, '\r\n'))
-    assert.match(extractShopStatsViewDefinition(crlfSchema), /^CREATE VIEW shop_stats/)
+    writeFileSync(crlfSchema, readFileSync(d1InitPath, 'utf8').replace(/\n/g, '\r\n'))
+    assert.match(extractShopStatsViewDefinition(crlfSchema), /^CREATE VIEW(?:\s+IF NOT EXISTS)?\s+shop_stats/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

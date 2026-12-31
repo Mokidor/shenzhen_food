@@ -60,7 +60,6 @@ test('fixture: extracts approved named follow-ups, supports alias, preserves acr
       db.close()
     }
 
-    // Re-sync re-extracts the follow-up and keeps the mapping intact.
     importSourceDatabase({ sourcePath: fixturePath, dbPath, backup: false })
     const dbAfterSync = new DatabaseSync(dbPath, { readOnly: true })
     try {
@@ -70,8 +69,7 @@ test('fixture: extracts approved named follow-ups, supports alias, preserves acr
       dbAfterSync.close()
     }
 
-    // Idempotent table migration check.
-    let writable = new DatabaseSync(dbPath)
+    const writable = new DatabaseSync(dbPath)
     writable.exec('DROP TABLE source_reviews; DROP TABLE source_commenter_accounts;')
     writable.close()
     assert.equal(migrateSourceReviews({ dbPath, backup: false }).changed, true)

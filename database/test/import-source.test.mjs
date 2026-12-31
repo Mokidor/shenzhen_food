@@ -41,7 +41,7 @@ function snapshotCommunity(dbPath) {
   }
 }
 
-test('fixture: source import preserves community/guest/auth/review data, hides orphan shops, resurrects reappearing shops, deletes cleared app_meta, and keeps merged status', async () => {
+test('fixture: source import preserves community/guest/auth/review data, hides orphan shops, resurrects reappearing shops, deletes cleared app_meta, bumps catalog_version, and keeps merged status', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'szms-import-source-'))
   const dbPath = join(dir, 'runtime.sqlite')
   const modifiedSource = join(dir, 'sheet-data.json')
@@ -130,6 +130,7 @@ test('fixture: source import preserves community/guest/auth/review data, hides o
     const direct = new DatabaseSync(dbPath)
     direct.exec('PRAGMA foreign_keys = ON')
     direct.prepare("INSERT INTO app_meta(key, value) VALUES ('last_sync_at', '2026-12-30T00:00:00.000Z')").run()
+    const catVerBefore = Number(direct.prepare("SELECT value FROM app_meta WHERE key = 'catalog_version'").get()?.value ?? 0)
     direct.prepare("INSERT INTO guest_recommendation_votes(guest_hash, recommendation_id, value) VALUES ('guest_hash_1', 'tFutian-2', 1)").run()
     direct.prepare("INSERT INTO shop_checkins(actor_key, shop_id, user_id) VALUES ('guest:guest_hash_1', ?, NULL)").run(targetShopId)
     direct.prepare("UPDATE shops SET status = 'merged', merged_into = ? WHERE id = ?").run(targetShopId, mergedSourceShopId)
@@ -137,12 +138,6 @@ test('fixture: source import preserves community/guest/auth/review data, hides o
 
     const beforeCommunity = snapshotCommunity(dbPath)
 
-    // Mutate snapshot:
-    // 1. Update recommender of tFutian-2;
-    // 2. Remove tFutian-3 (orphan shop -> hidden);
-    // 3. Remove tNanshan-2 (shop has user rec -> stays active & clears stale source term);
-    // 4. Clear summary_note in 数据总结 (must be deleted from app_meta while keeping last_sync_at);
-    // 5. Rename 宝安区 sheet.id (`tBaoan` -> `tBaoanV2`).
     const source = JSON.parse(readFileSync(fixturePath, 'utf8'))
     const futian = source.sheets.find((sheet) => sheet.name === '福田区')
     futian.rows[1][4] = { v: '推荐人甲V2' }
@@ -166,6 +161,8 @@ test('fixture: source import preserves community/guest/auth/review data, hides o
       assert.equal(check.prepare('SELECT status FROM shops WHERE id = ?').get(userKeptShopId).status, 'active')
       assert.equal(check.prepare("SELECT value FROM app_meta WHERE key = 'summary_note'").get(), undefined, 'cleared summary_note must be deleted')
       assert.equal(check.prepare("SELECT value FROM app_meta WHERE key = 'last_sync_at'").get().value, '2026-12-30T00:00:00.000Z')
+      const catVerAfter = Number(check.prepare("SELECT value FROM app_meta WHERE key = 'catalog_version'").get()?.value ?? 0)
+      assert.equal(catVerAfter, catVerBefore + 1, 'import-source must atomically bump catalog_version')
 
       const keptSearch = check.prepare('SELECT search_text FROM shops WHERE id = ?').get(userKeptShopId).search_text
       assert.ok(keptSearch.includes('保留用户专属菜yy'))
@@ -182,7 +179,6 @@ test('fixture: source import preserves community/guest/auth/review data, hides o
       check.close()
     }
 
-    // P1-2 verification: when removed row tFutian-3 REAPPEARS in source, its hidden shop MUST resurrect to 'active'!
     const resurrectedStats = importSourceDatabase({ sourcePath: fixturePath, dbPath, backup: false })
     assert.ok(resurrectedStats.shops.resurrected >= 1, 'reappearing hidden source shop must resurrect to active')
     const checkRevived = new DatabaseSync(dbPath, { readOnly: true })
@@ -227,7 +223,6 @@ test('fixture: importSourceDatabase enforces mass-hide guard (aborts without bac
     )
     assert.equal(existsSync(backupDir) ? readdirSync(backupDir).length : 0, 0)
 
-    // Remove > 50% of source recommendations (with custom small minHideThreshold=2 to test guard).
     const emptied = JSON.parse(readFileSync(fixturePath, 'utf8'))
     emptied.sheets.find((s) => s.name === '福田区').rows = [emptied.sheets.find((s) => s.name === '福田区').rows[0]]
     emptied.sheets.find((s) => s.name === '宝安区').rows = [emptied.sheets.find((s) => s.name === '宝安区').rows[0]]
