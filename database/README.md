@@ -3,69 +3,70 @@
 数据链：
 
 ```text
-腾讯文档快照 JSON
-   → build-db.mjs（v1 归一化 staging，legacy）
-   → build-v2.mjs（店铺归并 + 推荐/报告拆分）
-   → data/szms.sqlite（v2 运行库，当前线上读取）
+腾讯文档快照 JSON（https://docs.qq.com/sheet/DR1h3c3drWVZIUkN3）
+   → build-db.mjs（v1 归一化 staging，legacy，含 TIP_NAME_CORRECTIONS）
+   → build-v2.mjs（店铺归并 + BRAND_ALIASES 合并存根 + 推荐/报告拆分）
+   → 本地运行库：data/szms.sqlite（Node + node:sqlite）
+   → 云端数据层：export-d1.mjs → Cloudflare D1（schema：d1/0001_init.sql）+ Cloudflare R2（25 表 JSON 逻辑备份）
 ```
 
-后端只读 SQLite；页面运行时不会访问腾讯文档。
+后端只读/写 SQLite 或 Cloudflare D1；页面运行时不会访问腾讯文档。
 
 ## 入口
 
 ```bash
-# 1. 抓取快照（可选；仓库已有当前快照）
+# 1. 抓取最新腾讯文档快照（写入被 .gitignore 忽略的 database/source/sheet-data.json）
 node database/scripts/fetch-sheet.mjs
-# 2. 全新空库：生成 v2 运行库
+
+# 2. 本地 SQLite：全新空库生成 v2 运行库
 pnpm build:db
-# 已有用户/社区数据：增量同步源快照（保留社区数据，默认先备份）
+# 已有用户/社区/游客数据：增量同步源快照（保留社区与游客数据，默认先备份，支持 --if-changed / --force）
 pnpm sync:db
-# 手动在线备份
+# 手动在线备份（VACUUM INTO）
 pnpm backup:db
+# 旧本地运行库一键幂等升级（微信身份 + 文字评价 + 原表追评 + 推荐级投票 + 游客评价/打卡 + shop_stats）
+node database/scripts/migrate-all.mjs
+# 也可单独运行各迁移与追评批准脚本
+pnpm migrate:votes
+pnpm migrate:reviews
+pnpm migrate:wechat
+pnpm migrate:source-reviews
+pnpm approve:commenters 昵称1 昵称2
+
+# 3. Cloudflare D1 + R2 数据管线
+# 生成幂等 D1 初始化/增量同步 SQL（无 BEGIN/COMMIT/PRAGMA，支持 --if-changed / --hash-file）
+node database/scripts/export-d1.mjs --out database/data/d1-sync.sql
+# 生成 D1 管理员引导 SQL（仅含 SHA-256 哈希；明文邀请码只向 stderr 打印一次）
+node database/scripts/d1-create-user.mjs --name 管理员 --role admin --out database/data/d1-admin.sql
+# 生成旧 D1 库升级 SQL（from=pre-d038e1e 或 upstream-d038e1e，保留既有用户与数据）
+node database/scripts/d1-upgrade-sql.mjs --from pre-d038e1e --out database/data/d1-upgrade.sql
+# R2 逻辑 JSON 备份导出 / 校验 / 转 D1 恢复 SQL / 本地恢复（全 25 表 + SHA-256）
+node database/scripts/d1-backup.mjs export --db database/data/szms.sqlite --out database/data/backup.json
+node database/scripts/d1-backup.mjs verify --in database/data/backup.json
+node database/scripts/d1-backup.mjs to-sql --in database/data/backup.json --out database/data/d1-restore.sql
 ```
 
-- `scripts/fetch-sheet.mjs`：读取文档页面拿子表列表和匿名 Cookie，再请求每个 tab 的 `opendoc` JSONP；返回的 `padSubId` 必须等于请求 tab，否则该 tab 记为失败，不会冒充成功。
-- `scripts/sheet-codec.mjs`：解压 `related_sheet` 的 zlib/base64 数据，遍历 protobuf-like 的共享字符串表与稀疏单元格。
-- `scripts/build-db.mjs`：把快照归一化成 v1 staging（legacy）；仍是 `build-v2.mjs` 的输入。`pnpm build:legacy` 可单独运行。
-- `scripts/build-v2.mjs`：把 v1 推荐行拆成规范店铺、推荐记录和避雷报告，生成 `data/szms.sqlite`，并复制分类/区域/攻略/来源元数据。
-- `scripts/import-source.mjs`：把新快照增量合并进运行库；源行按稳定 id upsert，消失的源行标记 `hidden`，社区表和用户内容不动；导入前默认备份，合并后按批准映射重建 `source_reviews`。
-- `scripts/source-reviews.mjs`：按源表列位置区分推荐正文与追评；`scripts/approve-source-commenters.mjs`（`pnpm approve:commenters`）把批准的原表昵称映射到账号并抽取命名追评，可用 `--alias 原表昵称=账号显示名` 复用已有账号；`scripts/migrate-source-reviews.mjs` 创建追评相关表。
-- `scripts/backup-db.mjs`：用 `VACUUM INTO` 做一致性在线备份，按保留期清理旧备份。
-- `scripts/create-user.mjs`：创建成员/审核员/管理员并打印一次性邀请码；用于初始化第一个管理员。
+## 文件说明
+
 - `schema.sql`：v1 legacy 表（仅供 staging 和旧测试）。
-- `schema-v2.sql`：v2 运行库 schema。
-- `source/sheet-data.json`：当前快照（唯一原始输入）。
-- `test/import.test.mjs`：v1 归一化检查；`test/v2.test.mjs`：v2 建库与归并检查；`test/import-source.test.mjs`：增量导入；`test/source-reviews.test.mjs`：追评分拣、批准映射与抽取重建；`test/backup.test.mjs`：备份、WAL 与自动备份调度。
+- `schema-v2.sql`：本地 SQLite v2 运行库 schema（25 张表 + 2 个视图）。
+- `d1/0001_init.sql`：Cloudflare D1 初始迁移（与 `schema-v2.sql` 25 张表 + 2 个视图同构，去掉 `PRAGMA`/`BEGIN`/`COMMIT`，全 `IF NOT EXISTS`，适配 `wrangler d1 migrations apply` 与 `wrangler d1 execute --file`）。`database/d1/` 目录仅放编号迁移 `.sql`。
+- `lib/backup-format.mjs`：零 `node:*` 依赖的纯 Web Standard 25 表逻辑备份格式与 SHA-256 校验模块。
+- `lib/sheet-codec-web.mjs`：零 `node:*` 依赖的纯 Web Standard 腾讯文档解码器（`DecompressionStream('deflate')` + 安全 BigInt varint + 多块解析）。
+- `lib/sheet-fetch-web.mjs`：零 `node:*` 依赖的纯 Web Standard 腾讯文档抓取器（强校验每表 `padSub`，任一子表失败即中止）。
+- `lib/sheet-normalize.mjs`：零 `node:*` 依赖的纯 JS 归一化与 v2 投影器（含 `TIP_NAME_CORRECTIONS`、`BRAND_ALIASES` 合并存根、`PLACE_TABS` 缺失保护、跨 locale 稳定的码点 SHA-256 `contentHash`、`SOURCE_APP_META_KEYS` 及统一 `formatUserRecommendationSearchText`）。
+- `lib/sql-format.mjs` / `lib/cli-args.mjs`：D1 安全 SQL 字面量/80KB 上限检查与严格 CLI 参数解析。
+- `scripts/build-v2.mjs`：生成 v2 运行库，写入 `app_meta.source_content_hash`；检测到任意社区/认证/评价/投票/游客表或用户内容（或锁/IO 异常）时 fail-closed 拒绝覆盖。
+- `scripts/import-source.mjs`：增量同步源快照；重现源店自动从 `hidden` 复活为 `active`（仅保留 `merged` 不可覆盖）、清理源表已删的 `SOURCE_APP_META_KEYS`、支持大面积隐藏阈值保护（超阈值需 `--force`）、重提 `source_reviews` 并支持 `--if-changed`。
+- `scripts/export-d1.mjs`：生成 D1 幂等初始化与增量同步 SQL（先插非 `merged` 店铺再插别名存根、自动复活重现源店、清理已删源 `app_meta` 键、支持 `--if-changed`/`--hash-file`）。
+- `scripts/migrate-all.mjs` / `migrate-votes.mjs` / `migrate-reviews.mjs` / `migrate-wechat.mjs` / `migrate-source-reviews.mjs`：本地运行库幂等迁移脚本（全部带 `busy_timeout`、备份与 `--db`/`SZMS_DB_PATH`/`--no-backup`）。
+- `scripts/d1-upgrade-sql.mjs` / `d1-create-user.mjs` / `d1-backup.mjs`：D1 升级、管理员引导与 R2 备份恢复离线工具。
+- `scripts/source-reviews.mjs` / `approve-source-commenters.mjs`：批准原表追评昵称并提取 `source_reviews`。
+- `test/fixtures/minimal-sheet.json`：无隐私 20 子表合成测试夹具（含 `1点点→一点点`、`x→美团外卖宝藏券`、追评样例）。
 
-> `build-v2.mjs` 是全新空库的整库构建器。它检测到目标库已有 `users / invite_codes / auth_identities / oauth_states / sessions / submissions / recommendation_votes / legacy_shop_votes / votes / shop_reviews / source_commenter_accounts / source_reviews / moderation_log` 或 `origin = user/admin` 的内容时会拒绝覆盖。运行库已有真实管理员账号，**源数据更新请用 `pnpm sync:db`，不要运行整库重建**。`sync:db` 会先把源内容构建到影子库，再在单事务里合并；移除的源行标记 `hidden`，不物理删除。
+## v2 表（共 25 张表 + 2 个视图）
 
-## v2 当前口径
-
-| 项目 | 数值 |
-| --- | --- |
-| 子表 | 20 |
-| 推荐记录 `recommendations` | 276 |
-| 规范店铺 `shops` | 286 家活跃 + 2 条合并跳转旧店铺（262 家有推荐 + 24 家黑榜-only；41 家为饮品/零食品牌级） |
-| 可检索店铺 | 262（美食 219 / 饮品 17 / 零食 24 / 休闲娱乐 2） |
-| 推荐人 | 82 位（原名保留在推荐记录，不转账号） |
-| 点赞 | 15（子表点赞 6 + 登记动作 9）；页面展示时并入“夯”（另有原表夯 16）；网站评价在 `recommendation_votes` 中按 `value = 1 / -1` 保存，逐条推荐汇总，旧整店票留在 `legacy_shop_votes` |
-| 避雷报告 `reports` | 27 条、26 组；其中 2 条是品牌/范围级提醒 |
-| 省钱攻略 | 7 条 |
-| 质量快照 | 缺地址 6、缺推荐菜/品名 12、缺推荐人 12、未填店名 1、避雷重复 1 |
-| 原表追评 | 批准昵称后，命名追评进入 `source_reviews`，在详情「用户评价」中与网站评价合并分页显示（不展示来源标签）；推荐正文、无名/未批准追评仍在推荐卡 |
-
-- 饮品/零食没有地址的记录按品牌级店铺归并（`shops.scope = 'brand'`）；有具体地址的按分店处理。
-- 品牌别名在 `scripts/build-v2.mjs` 的 `BRAND_ALIASES` 中人工确认后维护；当前 `1点点` 并入 `一点点`、`瑞星咖啡` 并入 `瑞幸咖啡`，旧店铺保留为 `status='merged'`、`merged_into` 指向规范店铺的跳转记录。其他写法仍需人工核对，不会自动合并。
-- 省钱攻略源表第 5 行的名称是占位符 `x`；`scripts/build-db.mjs` 的 `TIP_NAME_CORRECTIONS` 在构建时把它显示为「美团外卖宝藏券」，`tips.raw` 仍保留原始值。原表更新后可以删除这条覆盖。
-- 原表 27 条避雷中，“深圳所有歌志轩拉面”“地铁站所有的新疆烧烤”保存为 `reports.target_kind = 'brand' | 'area'`，不建门店。
-- 黑榜-only 店铺不会进入普通首页/检索/搜索，只在黑榜查询中出现。
-
-## v2 表
-
-- 内容：`shops`、`recommendations`、`reports`、`tips`、`categories`、`districts`、`source_tabs`、`about_notes`、`actions`、`likes_entries`、`app_meta`。
-- 社区（邀请码、用户、微信身份、OAuth 状态、投稿、审核与审计、按推荐夯/拉评价、文字评价、原表追评映射）：`users`、`invite_codes`、`auth_identities`、`oauth_states`、`sessions`、`submissions`、`moderation_log`、`recommendation_votes`、`legacy_shop_votes`、`shop_reviews`、`source_commenter_accounts`、`source_reviews`。
-- 读模型：`shop_stats`、`user_contribution_stats`。
-
-详细模型、迁移步骤和待实施阶段见 [docs/MIGRATION-V2.md](../docs/MIGRATION-V2.md)。旧的设计说明见 [docs/DESIGN.md](../docs/DESIGN.md)。
-
-> `database/data/szms.sqlite` 是运行库；不要直接编辑。改口径请改快照 / 导入器，然后跑 `pnpm sync:db` 和测试。`database/data/shenzhen-food.sqlite` 是 v1 legacy 构建产物，保留用于对比和回退，不是当前线上库。
+- **内容表（11）**：`app_meta`、`categories`、`districts`、`source_tabs`、`tips`、`actions`、`likes_entries`、`about_notes`、`shops`、`recommendations`、`reports`。
+- **社区、认证与评价表（12）**：`users`、`invite_codes`、`auth_identities`、`oauth_states`、`sessions`、`submissions`、`recommendation_votes`、`legacy_shop_votes`、`shop_reviews`、`source_commenter_accounts`、`source_reviews`、`moderation_log`。
+- **游客互动与打卡表（2）**：`guest_recommendation_votes`（匿名访客签名 Cookie 哈希按推荐投夯/拉）、`shop_checkins`（登录用户与匿名访客独立整店打卡）。
+- **读模型视图（2）**：`shop_stats`（合并 `recommendation_votes + guest_recommendation_votes + legacy_shop_votes` 为 `site_like_count`/`site_dislike_count`，保留 `legacy_like_count`/`legacy_dislike_count`，并统计 `shop_checkins` 为 `site_checkin_count`）、`user_contribution_stats`。

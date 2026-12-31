@@ -12,12 +12,14 @@ import { dirname, extname, relative, resolve, sep } from 'node:path'
 import { Readable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 
+import { DEFAULT_DOC_ID } from '../../database/lib/sheet-fetch-web.mjs'
 import { createNodeSqliteAdapter } from './node-sqlite-adapter.mjs'
 import { createAsyncRepository } from './repository-core.mjs'
 import { createAsyncCommunityStore } from './community-core.mjs'
 import { createBaiduMapResolver } from './baidu-map.mjs'
 import { createWechatClient } from './wechat.mjs'
 import { createRateLimiter } from './rate-limit.mjs'
+import { syncSheetToDatabase } from './sheet-sync.mjs'
 import {
   CSP,
   DEFAULT_GUEST_MINT_LIMIT,
@@ -269,6 +271,17 @@ export function createServer(options = {}) {
     ? options.backupIntervalMs
     : (Number.isFinite(backupIntervalHours) && backupIntervalHours > 0 ? backupIntervalHours * 60 * 60 * 1000 : 0)
 
+  const syncIntervalHours = options.syncIntervalMs !== undefined
+    ? (options.syncIntervalMs > 0 ? options.syncIntervalMs / (60 * 60 * 1000) : null)
+    : Number.parseFloat(process.env.SZMS_SYNC_INTERVAL_HOURS ?? '0')
+  const syncIntervalMs = options.syncIntervalMs !== undefined
+    ? options.syncIntervalMs
+    : (Number.isFinite(syncIntervalHours) && syncIntervalHours > 0 ? syncIntervalHours * 60 * 60 * 1000 : 0)
+  const syncDocId = options.syncDocId ?? process.env.SZMS_SYNC_DOC_ID ?? DEFAULT_DOC_ID
+  const syncCookie = options.syncCookie ?? process.env.TENCENT_DOCS_COOKIE ?? ''
+  const syncFetchImpl = options.syncFetchImpl ?? globalThis.fetch
+  const syncBackupBeforeWrite = options.syncBackupBeforeWrite ?? true
+
   if (!existsSync(dbPath)) {
     throw new Error(`数据库不存在：${dbPath}。请先在项目根目录运行 pnpm build:db。`)
   }
@@ -301,7 +314,26 @@ export function createServer(options = {}) {
   // Warm the small metadata/stats read caches on startup (same as upstream).
   Promise.all([repository.getMeta(), repository.getStats()]).catch(() => {})
 
+  const syncLockKey = `node:${dbPath}`
   let closed = false
+  const beforeSyncWrite = syncBackupBeforeWrite
+    ? () => {
+        if (closed) return
+        const result = backupDatabase({ dbPath, backupDir, keepDays: backupKeepDays })
+        console.log(`[szms] pre-sync backup: ${result.path}`)
+      }
+    : null
+
+  const syncConfig = {
+    docId: syncDocId,
+    cookie: syncCookie,
+    autoSyncEnabled: Number.isFinite(syncIntervalMs) && syncIntervalMs > 0,
+    intervalHours: Number.isFinite(syncIntervalMs) && syncIntervalMs > 0 ? syncIntervalMs / (60 * 60 * 1000) : null,
+    fetchImpl: syncFetchImpl,
+    lockKey: syncLockKey,
+    beforeWrite: beforeSyncWrite,
+  }
+
   const guestRateLimits = options.guestRateLimits ?? {
     mintLimit: parseNonNegativeInt(process.env.SZMS_GUEST_MINT_LIMIT, DEFAULT_GUEST_MINT_LIMIT),
     mintWindowMs: parseNonNegativeInt(process.env.SZMS_GUEST_MINT_WINDOW_MS, DEFAULT_GUEST_MINT_WINDOW_MS),
@@ -321,6 +353,8 @@ export function createServer(options = {}) {
     r2,
     backupAdapter: readAdapter,
     backupKeepDays,
+    syncAdapter: writeAdapter,
+    syncConfig,
     guestSecret: options.guestSecret ?? process.env.SZMS_GUEST_SECRET ?? '',
     rateLimiter: options.rateLimiter ?? createRateLimiter(),
     guestRateLimits,
@@ -481,9 +515,37 @@ export function createServer(options = {}) {
     backupTimer.unref?.()
   }
 
+  let syncTimer = null
+  if (Number.isFinite(syncIntervalMs) && syncIntervalMs > 0) {
+    syncTimer = setInterval(() => {
+      if (closed) return
+      syncSheetToDatabase(writeAdapter, {
+        docId: syncDocId,
+        cookie: syncCookie,
+        fetchImpl: syncFetchImpl,
+        r2,
+        lockKey: syncLockKey,
+        beforeWrite: beforeSyncWrite,
+      })
+        .then((result) => {
+          if (closed) return
+          console.log(
+            `[szms] automatic sync (${result.docId}): status=${result.status}, `
+            + `shops=+${result.summary.shops.inserted}/~${result.summary.shops.updated}/-${result.summary.shops.hidden}`,
+          )
+        })
+        .catch((error) => {
+          if (closed || error?.code === 'sync_in_progress') return
+          console.error('[szms] automatic sync failed:', error?.message ?? error)
+        })
+    }, syncIntervalMs)
+    syncTimer.unref?.()
+  }
+
   server.on('close', () => {
     closed = true
     if (backupTimer) clearInterval(backupTimer)
+    if (syncTimer) clearInterval(syncTimer)
     try { repository.close() } catch { /* already closed */ }
     try { community.close() } catch { /* already closed */ }
   })

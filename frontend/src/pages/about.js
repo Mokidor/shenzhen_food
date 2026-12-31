@@ -2,6 +2,7 @@ import { api } from '../api.js'
 import { h, isAbortError, setChildren } from '../lib/dom.js'
 import { icon } from '../lib/icons.js'
 import { formatDate, formatDateTime, formatNumber } from '../lib/format.js'
+import { syncStatusLabel } from '../lib/syncSummary.js'
 import { SOURCE_URL } from '../config.js'
 import { errorState, skeletonBlock } from '../components/states.js'
 
@@ -22,12 +23,14 @@ const TAB_KIND_LABELS = {
 function sourceCard(meta, stats) {
   const summaryNote = meta.summaryNote || stats.about?.summaryNote || ''
   const sourceUrl = meta.source?.url || SOURCE_URL
+  const lastSyncedAt = meta.source?.lastSyncedAt || meta.source?.importedAt
+  const syncStatusText = meta.source?.lastSyncStatus ? syncStatusLabel(meta.source.lastSyncStatus) : ''
   return h('section', { class: 'about-card about-card--source' },
     h('div', { class: 'about-card-head' },
       h('div', {},
         h('p', { class: 'eyebrow' }, '数据来源'),
         h('h2', { class: 'about-card-title' }, meta.source?.title || meta.site?.title || '深圳焚诀'),
-        h('p', { class: 'about-card-text' }, '一张由群友共同维护的深圳本地美食腾讯文档，网页是它的检索视图。'),
+        h('p', { class: 'about-card-text' }, '一张由群友共同维护的深圳本地美食腾讯文档，网页支持定时自动增量同步，将其整理为可检索视图。'),
       ),
       h('span', { class: 'about-seal' }, '群友共创'),
     ),
@@ -39,8 +42,8 @@ function sourceCard(meta, stats) {
       ),
       h('div', { class: 'source-row' },
         icon('sparkle', 16),
-        h('span', {}, '本次入库'),
-        h('strong', {}, formatDateTime(meta.source?.importedAt)),
+        h('span', {}, '最近同步'),
+        h('strong', {}, syncStatusText ? `${formatDateTime(lastSyncedAt)} · ${syncStatusText}` : formatDateTime(lastSyncedAt)),
       ),
       h('div', { class: 'source-row' },
         icon('store', 16),
@@ -72,16 +75,16 @@ function sourceCard(meta, stats) {
 function pipelineCard() {
   const steps = [
     { label: '腾讯文档', note: '群友维护的原始表格' },
-    { label: '快照 JSON', note: 'database/source/sheet-data.json' },
-    { label: 'SQLite', note: 'database/data/szms.sqlite' },
-    { label: 'Node API', note: 'backend/src/server.mjs' },
-    { label: '前端页面', note: 'frontend/src/*' },
+    { label: '内容哈希检测', note: '定时轮询，无变更零写入' },
+    { label: '增量同步 SQLite / D1', note: '保留社区、审核与游客打卡' },
+    { label: 'API 服务', note: 'Node HTTP 或 Cloudflare Workers / Pages Functions' },
+    { label: '前端页面', note: 'frontend/src/* 原生 ES Modules' },
   ]
   return h('section', { class: 'about-card' },
     h('div', { class: 'about-card-head' },
       h('div', {},
         h('p', { class: 'eyebrow' }, '怎么来的'),
-        h('h2', { class: 'about-card-title' }, '一条可复现的数据链'),
+        h('h2', { class: 'about-card-title' }, '一条可复现的自动同步数据链'),
       ),
     ),
     h('ol', { class: 'pipeline' },
@@ -91,7 +94,7 @@ function pipelineCard() {
         h('span', { class: 'pipeline-note' }, step.note),
       )),
     ),
-    h('p', { class: 'about-card-text' }, '同一家店铺的多条推荐会归并到店铺；店铺级汇总夯、拉与打卡，避雷记录按店铺归组。空白行、纯序号行不会进入页面记录，整体页面不修改原表。'),
+    h('p', { class: 'about-card-text' }, '同一家店铺的多条推荐会归并到店铺；每条推荐可单独投夯/拉，整店汇总夯、拉与独立去过打卡，避雷记录按店铺归组。支持 GitHub Actions 定时同步、Cloudflare Workers Cron（付费计划）、本地服务定时轮询以及管理员在工作台手动触发增量同步；原表无变更时不写库，更新时保留全部社区与游客数据。'),
   )
 }
 
@@ -163,9 +166,9 @@ function nextStepsCard(stats) {
       ...steps.map((step) => h('li', {}, step.text)),
     ),
     h('div', { class: 'refresh-box' },
-      h('p', {}, '更新数据的命令（在项目根目录运行，增量同步会自动先备份并保留社区数据）：'),
+      h('p', {}, '自动同步与手动更新：'),
       h('pre', {}, h('code', {}, 'pnpm fetch:sheet\npnpm sync:db')),
-      h('p', { class: 'refresh-note' }, '仅全新空库时使用 pnpm build:db。抓取脚本只读取公开可访问的快照；遇到需要登录或权限的情况，请由维护者先导出表格再替换 database/source/sheet-data.json。'),
+      h('p', { class: 'refresh-note' }, '线上已支持定时自动增量同步（GitHub Actions 定时同步至 D1 / 付费 Workers Cron / Node 环境变量 SZMS_SYNC_INTERVAL_HOURS），管理员也可在「登录 / 工作台」点击立即检查并同步。手动运行 pnpm sync:db 会先自动备份并保留社区、评价与打卡数据；仅全新空库时使用 pnpm build:db。'),
     ),
   )
 }

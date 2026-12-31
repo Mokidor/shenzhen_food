@@ -13,100 +13,28 @@ import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { parseSheetPayload, stripJsonp } from './sheet-codec.mjs'
+import {
+  buildApiUrl,
+  decodeEntities,
+  DEFAULT_DOC_ID,
+  DEFAULT_TIMEOUT_MS,
+  DEFAULT_USER_AGENT,
+  mergeCookies,
+  parseTabList,
+  toPlainRows,
+  validateTabResponse,
+} from '../lib/sheet-fetch-web.mjs'
 
-const DEFAULT_DOC_ID = 'DR1h3c3drWVZIUkN3'
+export {
+  buildApiUrl,
+  decodeEntities,
+  mergeCookies,
+  parseTabList,
+  toPlainRows,
+  validateTabResponse,
+}
+
 const DEFAULT_OUTPUT = resolve(dirname(fileURLToPath(import.meta.url)), '../source/sheet-data.json')
-const UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36'
-const DEFAULT_TIMEOUT_MS = 30_000
-
-/**
- * Decode HTML entities in the embedded tab list.
- * `&amp;` MUST be replaced last to avoid double-unescaping `&amp;lt;` etc.
- */
-export function decodeEntities(value) {
-  return String(value ?? '')
-    .replaceAll('&quot;', '"')
-    .replaceAll('&#39;', "'")
-    .replaceAll('&lt;', '<')
-    .replaceAll('&gt;', '>')
-    .replaceAll('&amp;', '&')
-}
-
-export function parseTabList(html) {
-  const match = String(html ?? '').match(/id="footerDomStr"[^>]*>([\s\S]*?)<\/div>/)
-  if (!match) return null
-  const parsed = JSON.parse(decodeEntities(match[1]))
-  return Array.isArray(parsed) ? parsed : null
-}
-
-/**
- * Merge Cookie header strings by cookie name; later strings override earlier
- * ones so `TENCENT_DOCS_COOKIE` takes precedence over anonymous cookies.
- */
-export function mergeCookies(...cookieStrings) {
-  const jar = new Map()
-  for (const raw of cookieStrings) {
-    if (!raw) continue
-    for (const part of String(raw).split(';')) {
-      const trimmed = part.trim()
-      if (!trimmed) continue
-      const eq = trimmed.indexOf('=')
-      if (eq <= 0) continue
-      const name = trimmed.slice(0, eq).trim()
-      const value = trimmed.slice(eq + 1).trim()
-      if (name) jar.set(name, value)
-    }
-  }
-  return [...jar.entries()].map(([name, value]) => `${name}=${value}`).join('; ')
-}
-
-export function buildApiUrl(docId, tabId, endRow = 2000) {
-  const query = new URLSearchParams({
-    tab: tabId,
-    u: '',
-    noEscape: '1',
-    enableSmartsheetSplit: '1',
-    startrow: '0',
-    endrow: String(endRow),
-    needSheetState: '1',
-    sliceStates: '1',
-    block_end_col: '60',
-    block_end_row: String(endRow),
-    block_start_col: '0',
-    block_start_row: '0',
-    id: docId,
-    normal: '1',
-    outformat: '1',
-    wb: '1',
-    nowb: '0',
-    callback: 'clientVarsCallback',
-    xsrf: '',
-    t: String(Date.now()),
-  })
-  return `https://docs.qq.com/dop-api/opendoc?${query}`
-}
-
-export function toPlainRows(parsed) {
-  const rows = []
-  for (let r = 0; r <= parsed.maxR; r += 1) {
-    const row = []
-    for (let c = 0; c <= parsed.maxC; c += 1) {
-      const cell = parsed.grid.get(`${r},${c}`)
-      row.push(cell ? { v: cell.value, ...(cell.link ? { l: cell.link } : {}) } : null)
-    }
-    rows.push(row)
-  }
-  return rows
-}
-
-export function validateTabResponse(parsed, expectedTabId) {
-  if (!parsed?.padSub) {
-    throw new Error(`返回内容缺少 padSubId（期望 ${expectedTabId}，可能需要登录 Cookie）`)
-  }
-  if (parsed.padSub !== expectedTabId) {
-    throw new Error(`匿名读取返回了 ${parsed.padSub}，而不是请求的 ${expectedTabId}（可能需要登录 Cookie）`)
-  }
-}
 
 function writeJsonAtomic(target, payload) {
   const temporary = `${target}.${process.pid}.${Date.now()}.tmp`
@@ -119,6 +47,11 @@ function writeJsonAtomic(target, payload) {
   }
 }
 
+/**
+ * Fetch all tabs from a Tencent Docs sheet and write a JSON snapshot.
+ * On partial tab failures, preserves the existing snapshot and writes
+ * `*.partial.json` instead of clobbering the good snapshot.
+ */
 export async function fetchSheet(options = {}) {
   const docId = options.docId || DEFAULT_DOC_ID
   const output = resolve(options.output || DEFAULT_OUTPUT)
@@ -130,7 +63,7 @@ export async function fetchSheet(options = {}) {
   const pageUrl = `https://docs.qq.com/sheet/${docId}`
 
   const pageHeaders = {
-    'User-Agent': UA,
+    'User-Agent': DEFAULT_USER_AGENT,
     Accept: 'text/html',
     ...(userCookie ? { Cookie: mergeCookies(userCookie) } : {}),
   }
@@ -156,7 +89,7 @@ export async function fetchSheet(options = {}) {
     try {
       const tabResponse = await fetchImpl(buildApiUrl(docId, tab.id), {
         headers: {
-          'User-Agent': UA,
+          'User-Agent': DEFAULT_USER_AGENT,
           Accept: '*/*',
           Referer: `${pageUrl}?tab=${tab.id}`,
           ...(combinedCookie ? { Cookie: combinedCookie } : {}),

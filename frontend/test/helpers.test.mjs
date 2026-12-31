@@ -214,3 +214,49 @@ test('Cloudflare static asset config matches backend CSP verbatim and excludes n
   assert.match(ignore, /^src\/404\.html$/m)
   assert.match(ignore, /^assets\/404\.html$/m)
 })
+
+test('syncSummary formats statuses, diff summaries, short hashes, and 409/422 error codes', async () => {
+  const {
+    syncStatusLabel,
+    syncStatusTone,
+    shortHash,
+    formatSyncSummary,
+    formatSyncError,
+  } = await import('../src/lib/syncSummary.js')
+
+  assert.equal(syncStatusLabel('synced'), '已同步更新')
+  assert.equal(syncStatusLabel('unchanged'), '已是最新（无变更）')
+  assert.equal(syncStatusLabel('error'), '同步失败')
+  assert.equal(syncStatusLabel(null), '尚未记录')
+  assert.equal(syncStatusLabel('synced', { inProgress: true }), '同步中')
+
+  assert.equal(syncStatusTone('synced'), 'synced')
+  assert.equal(syncStatusTone('unchanged'), 'unchanged')
+  assert.equal(syncStatusTone('error'), 'error')
+  assert.equal(syncStatusTone(null), 'idle')
+  assert.equal(syncStatusTone('error', { inProgress: true }), 'running')
+
+  assert.equal(shortHash('abcdef0123456789abcdef'), 'abcdef012345')
+  assert.equal(shortHash(''), '—')
+  assert.equal(shortHash(null), '—')
+
+  assert.equal(formatSyncSummary(null), '')
+  assert.equal(formatSyncSummary({
+    shops: { inserted: 0, updated: 0, hidden: 0 },
+    recommendations: { inserted: 0, updated: 0, hidden: 0 },
+    reports: { inserted: 0, updated: 0, hidden: 0 },
+    statementCount: 0,
+  }), '无内容变更')
+  assert.equal(formatSyncSummary({
+    shops: { inserted: 2, updated: 1, hidden: 0 },
+    recommendations: { inserted: 3, updated: 0, hidden: 1 },
+    reports: { inserted: 0, updated: 0, hidden: 0 },
+    statementCount: 9,
+  }), '店铺：新增 2 / 更新 1 · 推荐：新增 3 / 隐藏 1 · 共 9 条写入')
+
+  assert.match(formatSyncError({ status: 409, payload: { error: { code: 'sync_in_progress' } } }), /正在执行/)
+  assert.match(formatSyncError({ status: 409, payload: { error: { code: 'sync_conflict' } } }), /并发同步冲突/)
+  assert.match(formatSyncError({ status: 422, payload: { error: { code: 'sync_mass_hide_blocked' } } }), /大面积隐藏/)
+  assert.match(formatSyncError({ status: 422, payload: { error: { code: 'sync_batch_too_large' } } }), /超出单次在线同步预算/)
+  assert.equal(formatSyncError({ status: 500, message: '网络超时' }), '网络超时')
+})

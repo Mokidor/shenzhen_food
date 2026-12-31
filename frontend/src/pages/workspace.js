@@ -910,9 +910,10 @@ function adminReviewsSection(reviews, { signal } = {}) {
   return actionCard(`用户评价（${reviews.length}）`, '立即公开；隐藏只影响公开页面，作者仍能看到并修改。', [listBox, errorBox])
 }
 
-function workspaceBody(user, meta, options, submissions, users, reviews, providers, authError, callbacks) {
+function workspaceBody(user, meta, options, submissions, users, reviews, providers, syncCard, authError, callbacks) {
   const sections = [accountCard(user, providers, authError, { onLoggedOut: callbacks.onLoggedOut })]
   if (user.role === 'admin') {
+    if (syncCard) sections.push(syncCard)
     sections.push(adminUsersSection(users, user.id, {
       signal: callbacks.signal,
       onOwnRoleChanged: callbacks.onFullReload,
@@ -1010,7 +1011,7 @@ export function render(container, ctx) {
         return
       }
       const isAdmin = user.role === 'admin'
-      const [meta, options, submissionsResult, userResult, reviewsResult, providerResult] = await Promise.all([
+      const [meta, options, submissionsResult, userResult, reviewsResult, providerResult, syncBundle] = await Promise.all([
         api.meta({ signal }),
         api.shopOptions({ signal }),
         api.submissions({}, { signal }),
@@ -1020,8 +1021,21 @@ export function render(container, ctx) {
           if (isAbortError(error) || signal.aborted) throw error
           return { wechat: {} }
         }),
+        isAdmin
+          ? Promise.all([
+              import('../components/adminSyncCard.js'),
+              api.adminSyncStatus({ signal }).then(
+                (data) => ({ data, error: null }),
+                (error) => {
+                  if (isAbortError(error) || signal.aborted) throw error
+                  return { data: null, error }
+                },
+              ),
+            ])
+          : Promise.resolve(null),
       ])
       if (signal.aborted || seq !== loadSeq) return
+      const syncCard = syncBundle ? syncBundle[0].createAdminSyncCard(syncBundle[1], { signal: ctx.signal }) : null
       setChildren(body, ...workspaceBody(
         user,
         meta,
@@ -1030,6 +1044,7 @@ export function render(container, ctx) {
         userResult.users ?? [],
         reviewsResult.reviews ?? [],
         providerResult,
+        syncCard,
         authError,
         {
           signal: ctx.signal,

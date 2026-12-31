@@ -4,6 +4,7 @@
  * Uses zero node:* imports so it runs natively on Cloudflare's V8 isolate runtime
  * without requiring nodejs_compat.
  */
+import { DEFAULT_DOC_ID } from '../../database/lib/sheet-fetch-web.mjs'
 import { randomBase64Url } from './crypto.mjs'
 import { createD1Adapter } from './db-adapter.mjs'
 import { createAsyncRepository } from './repository-core.mjs'
@@ -12,6 +13,7 @@ import { createBaiduMapResolver } from './baidu-map.mjs'
 import { createWechatClient } from './wechat.mjs'
 import { createRateLimiter } from './rate-limit.mjs'
 import { createR2Backup } from './r2-backup.mjs'
+import { syncSheetToDatabase } from './sheet-sync.mjs'
 import {
   CSP,
   DEFAULT_GUEST_MINT_LIMIT,
@@ -30,6 +32,8 @@ const WORKER_RATE_LIMITER = createRateLimiter()
 // Lazily initialized inside request handler (never at module top-level, complying with Workers V8 startup rules).
 let workerEphemeralGuestSecret = null
 let workerWarnedMissingGuestSecret = false
+const BACKUP_CRON = '0 3 * * *'
+const AUTO_SYNC_CRON = '0 */6 * * *'
 
 function resolveWorkerGuestSecret(env, overrides) {
   const explicit = overrides.guestSecret ?? env?.SZMS_GUEST_SECRET ?? ''
@@ -93,6 +97,16 @@ function buildAppFromEnv(env, overrides = {}) {
     fetchImpl: overrides.wechatFetchImpl ?? overrides.fetchImpl ?? globalThis.fetch,
   })
 
+  const syncConfig = {
+    docId: env?.SZMS_SYNC_DOC_ID || DEFAULT_DOC_ID,
+    cookie: env?.TENCENT_DOCS_COOKIE || '',
+    autoSyncEnabled: String(env?.SZMS_AUTO_SYNC ?? '0') === '1',
+    intervalHours: String(env?.SZMS_AUTO_SYNC ?? '0') === '1' ? 6 : null,
+    fetchImpl: overrides.syncFetchImpl ?? overrides.fetchImpl ?? globalThis.fetch,
+    lockKey: overrides.syncLockKey ?? 'cloudflare-d1',
+    ...(overrides.syncMaxStatements !== undefined ? { maxStatements: overrides.syncMaxStatements } : {}),
+  }
+
   const guestRateLimits = overrides.guestRateLimits ?? {
     mintLimit: parsePositiveInt(env?.SZMS_GUEST_MINT_LIMIT, DEFAULT_GUEST_MINT_LIMIT),
     mintWindowMs: parsePositiveInt(env?.SZMS_GUEST_MINT_WINDOW_MS, DEFAULT_GUEST_MINT_WINDOW_MS),
@@ -109,6 +123,8 @@ function buildAppFromEnv(env, overrides = {}) {
     r2,
     backupAdapter: adapter,
     backupKeepDays,
+    syncAdapter: adapter,
+    syncConfig,
     guestSecret: resolveWorkerGuestSecret(env, overrides),
     rateLimiter: overrides.rateLimiter ?? WORKER_RATE_LIMITER,
     guestRateLimits,
@@ -118,7 +134,7 @@ function buildAppFromEnv(env, overrides = {}) {
     turnstileFetchImpl: overrides.turnstileFetchImpl ?? overrides.fetchImpl ?? globalThis.fetch,
   })
 
-  return { app, adapter, r2, backupKeepDays }
+  return { app, adapter, r2, backupKeepDays, syncConfig }
 }
 
 /**
@@ -233,9 +249,51 @@ export async function handleCloudflareRequest(request, env, ctx = null, override
 
 /**
  * Cloudflare Workers Cron Trigger handler (`scheduled`):
- * Archives D1 logical JSON backup into private R2 (`0 3 * * *`).
+ * - `"0 3 * * *"` (or default): archive D1 logical JSON backup into private R2.
+ * - `"0 *\/6 * * *"`: check Tencent Docs for updates and apply incremental diff
+ *   when `env.SZMS_AUTO_SYNC === "1"` (recommended on Workers Paid plans; Free
+ *   plans should use `.github/workflows/sync-sheet.yml` due to 10ms CPU limit).
  */
 export async function handleCloudflareScheduled(controller, env, ctx = null, overrides = {}) {
+  const cron = String(controller?.cron ?? '')
+
+  if (cron === AUTO_SYNC_CRON) {
+    if (String(env?.SZMS_AUTO_SYNC ?? '0') !== '1') {
+      return { task: 'sync', skipped: true, reason: 'auto_sync_disabled' }
+    }
+    if (!env?.DB && !overrides.adapter) {
+      console.error('[szms] scheduled auto-sync skipped: missing DB binding')
+      return null
+    }
+    const adapter = overrides.adapter ?? createD1Adapter(env.DB)
+    const run = async () => {
+      const result = await syncSheetToDatabase(adapter, {
+        docId: env?.SZMS_SYNC_DOC_ID || DEFAULT_DOC_ID,
+        cookie: env?.TENCENT_DOCS_COOKIE || '',
+        fetchImpl: overrides.syncFetchImpl ?? overrides.fetchImpl ?? globalThis.fetch,
+        r2: env?.R2 ?? null,
+        lockKey: overrides.syncLockKey ?? 'cloudflare-d1',
+        ...(overrides.syncMaxStatements !== undefined ? { maxStatements: overrides.syncMaxStatements } : {}),
+      })
+      console.log(
+        `[szms] scheduled sync (${result.docId}): status=${result.status}, `
+        + `shops=+${result.summary.shops.inserted}/~${result.summary.shops.updated}/-${result.summary.shops.hidden}, `
+        + `statements=${result.summary.statementCount}`,
+      )
+      return { task: 'sync', ...result }
+    }
+    if (typeof ctx?.waitUntil === 'function') {
+      const promise = run()
+      ctx.waitUntil(promise)
+      return promise
+    }
+    return run()
+  }
+
+  if (cron && cron !== BACKUP_CRON) {
+    console.log(`[szms] unrecognized cron "${cron}", defaulting to R2 backup`)
+  }
+
   if (!env?.DB && !overrides.adapter) {
     console.error('[szms] scheduled backup skipped: missing DB binding')
     return null

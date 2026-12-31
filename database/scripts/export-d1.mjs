@@ -3,18 +3,21 @@
  * from either the Tencent Docs JSON snapshot (`--source`) or an existing local
  * v2 SQLite database (`--db`).
  *
- * Guarantees D1 compatibility:
+ * Guarantees D1 compatibility & Route 2 invariants:
  * - Zero BEGIN / COMMIT / ROLLBACK / PRAGMA / sqlite_sequence statements
  * - Every statement strictly single-line and < 80,000 bytes (D1 limit: 100 KB)
- * - Upserts source-derived content (`origin = 'sheet'`) and deletes source-owned
- *   `app_meta` keys that disappeared from the snapshot (e.g. cleared `summary_note`)
+ * - Upserts source-derived content (`origin = 'sheet'`) including
+ *   `app_meta.source_content_hash` and deletes source-owned `app_meta` keys
+ *   that disappeared from the snapshot (e.g. cleared `summary_note`)
  * - Emits non-merged shops BEFORE BRAND_ALIASES `status='merged'` stubs so
  *   D1 always-on FK `merged_into -> shops(id)` is always satisfied
  * - Resurrects previously hidden source shops back to `active` when they
  *   reappear in the source snapshot while NEVER overwriting `status = 'merged'`
- * - Preserves all community/review/auth/vote tables and user-origin rows
+ * - Preserves all community/guest/review/auth tables and user-origin rows
+ * - Rebuilds/appends `shops.search_text` matching `formatUserRecommendationSearchText`
  */
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -23,6 +26,11 @@ import { DatabaseSync } from 'node:sqlite'
 import { buildV2Database } from './build-v2.mjs'
 import { hasFlag, parseFlag } from '../lib/cli-args.mjs'
 import { TABLE_COLUMNS, TABLE_ORDER_BY } from '../lib/backup-format.mjs'
+import {
+  canonicalSourceContentJson,
+  compareCodePoints,
+  SOURCE_APP_META_KEYS,
+} from '../lib/sheet-normalize.mjs'
 import { assertD1StatementSafe, quotedIdent, sqlLiteral } from '../lib/sql-format.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -34,30 +42,16 @@ const REPLACE_SOURCE_TABLES = [
   'tips', 'actions', 'likes_entries', 'about_notes',
 ]
 
-const SOURCE_APP_META_KEYS = [
-  'title',
-  'doc_id',
-  'doc_url',
-  'exported_at',
-  'imported_at',
-  'source_file',
-  'schema_version',
-  'summary_note',
-  'quality_json',
-]
-
-function compareCodePoints(a, b) {
-  const x = String(a ?? '')
-  const y = String(b ?? '')
-  return x < y ? -1 : x > y ? 1 : 0
-}
-
 function buildInsertStatement(table, columns, row) {
   const colsSql = columns.map(quotedIdent).join(', ')
   const valsSql = columns.map((col) => sqlLiteral(row[col])).join(', ')
   return assertD1StatementSafe(`INSERT INTO ${quotedIdent(table)} (${colsSql}) VALUES (${valsSql});`)
 }
 
+/**
+ * SQLite expression aligned with `formatUserRecommendationSearchText(rec, shop.category)`
+ * so D1 sync SQL and Node/Worker JS produce matching `shops.search_text`.
+ */
 function userRecTermsSubquery() {
   const categoryExpr = 'CASE "shops"."category" WHEN \'food\' THEN \'美食\' WHEN \'drink\' THEN \'饮品 甜品\' WHEN \'snack\' THEN \'零食饮料\' WHEN \'entertainment\' THEN \'休闲娱乐\' ELSE \'\' END'
   const notesPart = (col) => `CASE WHEN json_valid(r.${quotedIdent(col)}) THEN COALESCE((SELECT GROUP_CONCAT(value, ' | ') FROM json_each(r.${quotedIdent(col)}) WHERE typeof(value) = 'text' AND TRIM(value) <> ''), '') ELSE '' END`
@@ -81,13 +75,34 @@ function userRecTermsSubquery() {
   ].join('')
 }
 
-function generateSyncStatementsFromDb(db, syncTs) {
+function computeContentHashFromDb(db) {
+  const stored = db.prepare("SELECT value FROM app_meta WHERE key = 'source_content_hash'").get()?.value
+  if (stored && /^[0-9a-f]{64}$/.test(stored)) return stored
+  return createHash('sha256')
+    .update(canonicalSourceContentJson({
+      appMeta: db.prepare('SELECT key, value FROM app_meta').all(),
+      categories: db.prepare('SELECT key, label, description, sort_order FROM categories').all(),
+      districts: db.prepare('SELECT name, sort_order, kind FROM districts').all(),
+      sourceTabs: db.prepare('SELECT id, name, kind, cells, rows FROM source_tabs').all(),
+      tips: db.prepare('SELECT id, source_row, method, name, icon, example, description, raw FROM tips').all(),
+      actions: db.prepare('SELECT id, store, action, district, source_row, matched_place_id, raw FROM actions').all(),
+      likesEntries: db.prepare('SELECT id, name, normalized_name, district, likes, source_row FROM likes_entries').all(),
+      aboutNotes: db.prepare('SELECT id, kind, position, payload FROM about_notes').all(),
+      shops: db.prepare("SELECT * FROM shops WHERE origin = 'sheet'").all(),
+      recommendations: db.prepare("SELECT * FROM recommendations WHERE origin = 'sheet' AND status = 'published'").all(),
+      reports: db.prepare("SELECT * FROM reports WHERE origin = 'sheet' AND status = 'published'").all(),
+    }))
+    .digest('hex')
+}
+
+function generateSyncStatementsFromDb(db, syncTs, contentHash) {
   const statements = []
   const push = (sql) => statements.push(assertD1StatementSafe(sql))
 
   // 1. Sync source-owned app_meta keys (upsert present, delete absent source keys).
   const metaRows = db.prepare(`SELECT key, value FROM app_meta ORDER BY ${TABLE_ORDER_BY.app_meta}`).all()
   const metaMap = new Map(metaRows.map((row) => [row.key, row.value]))
+  metaMap.set('source_content_hash', contentHash)
   for (const [key, value] of [...metaMap.entries()].sort((a, b) => compareCodePoints(a[0], b[0]))) {
     push(
       `INSERT INTO "app_meta" ("key", "value") VALUES (${sqlLiteral(key)}, ${sqlLiteral(value)}) `
@@ -112,6 +127,8 @@ function generateSyncStatementsFromDb(db, syncTs) {
 
   // 3. Upsert source shops (`origin = 'sheet'`): emit non-merged shops FIRST,
   //    then BRAND_ALIASES `status='merged'` stubs so FK `merged_into` is satisfied.
+  //    Resurrects previously hidden shops back to `active` while preserving any
+  //    existing `status = 'merged'` + `merged_into`.
   const shopCols = TABLE_COLUMNS.shops
   const sourceShops = db.prepare(
     `SELECT ${shopCols.map(quotedIdent).join(', ')} FROM shops WHERE origin = 'sheet' ORDER BY ${TABLE_ORDER_BY.shops}`,
@@ -139,7 +156,8 @@ function generateSyncStatementsFromDb(db, syncTs) {
     )
   }
 
-  // 4. Source recommendations: hide existing published sheet rows first, then upsert.
+  // 4. Source recommendations: hide existing published sheet rows first, then
+  //    upsert active source rows back to `'published'`.
   push(
     `UPDATE "recommendations" SET "status" = 'hidden', "updated_at" = ${sqlLiteral(syncTs)} `
     + 'WHERE "origin" = \'sheet\' AND "status" = \'published\';',
@@ -206,7 +224,8 @@ function generateSyncStatementsFromDb(db, syncTs) {
     + 'AND NOT EXISTS (SELECT 1 FROM "reports" rp WHERE rp."shop_id" = "shops"."id" AND rp."status" = \'published\');',
   )
 
-  // 7. Rebuild search_text for disappeared source shops kept alive by user recs.
+  // 7. Rebuild search_text for disappeared source shops that stayed active via
+  //    published user recommendations (matching formatShopBaseSearchText + formatUserRecommendationSearchText).
   const userTerms = userRecTermsSubquery()
   push(
     'UPDATE "shops" SET "search_text" = LOWER(TRIM('
@@ -239,6 +258,9 @@ function generateSyncStatementsFromDb(db, syncTs) {
   }
 }
 
+/**
+ * Generate D1-compatible idempotent sync SQL with optional change-detection skip.
+ */
 export function exportD1Sql(options = {}) {
   const syncTs = options.syncTs || new Date().toISOString()
   let workDir = null
@@ -263,11 +285,42 @@ export function exportD1Sql(options = {}) {
     }
 
     db = new DatabaseSync(targetSqlite, { readOnly: true })
-    const { statements, counts } = generateSyncStatementsFromDb(db, syncTs)
+    const contentHash = computeContentHashFromDb(db)
+
+    let previousHash = options.previousHash ? String(options.previousHash).trim() : null
+    const resolvedHashFile = options.hashFile ? resolve(options.hashFile) : null
+    if (!previousHash && resolvedHashFile && existsSync(resolvedHashFile)) {
+      previousHash = readFileSync(resolvedHashFile, 'utf8').trim() || null
+    }
+
+    const unchanged = Boolean(previousHash && previousHash === contentHash)
+    if (options.ifChanged && unchanged) {
+      return {
+        changed: false,
+        skipped: true,
+        contentHash,
+        sql: '',
+        statements: [],
+        statementCount: 0,
+        bytes: 0,
+        syncTs,
+        counts: {
+          shops: db.prepare("SELECT COUNT(*) AS n FROM shops WHERE origin = 'sheet' AND status = 'active'").get().n,
+          totalShops: db.prepare("SELECT COUNT(*) AS n FROM shops WHERE origin = 'sheet'").get().n,
+          aliasStubShops: db.prepare("SELECT COUNT(*) AS n FROM shops WHERE origin = 'sheet' AND status = 'merged'").get().n,
+          recommendations: db.prepare("SELECT COUNT(*) AS n FROM recommendations WHERE origin = 'sheet' AND status = 'published'").get().n,
+          reports: db.prepare("SELECT COUNT(*) AS n FROM reports WHERE origin = 'sheet' AND status = 'published'").get().n,
+        },
+        outPath: null,
+      }
+    }
+
+    const { statements, counts } = generateSyncStatementsFromDb(db, syncTs, contentHash)
     const header = [
       '-- szms Cloudflare D1 idempotent source sync SQL',
       `-- generated_at: ${syncTs}`,
-      '-- Safe for empty D1 or live D1 with community data (preserves users/invites/auth/reviews/votes/moderation_log).',
+      `-- source_content_hash: ${contentHash}`,
+      '-- Safe for empty D1 or live D1 with community/guest data (preserves users/invites/auth/reviews/votes/checkins/moderation_log).',
       '-- Apply with: npx wrangler d1 execute <DB_NAME> --remote --file=<this-file>',
     ]
     const sql = `${header.join('\n')}\n${statements.join('\n')}\n`
@@ -277,8 +330,15 @@ export function exportD1Sql(options = {}) {
       mkdirSync(dirname(resolvedOut), { recursive: true })
       writeFileSync(resolvedOut, sql, 'utf8')
     }
+    if (resolvedHashFile) {
+      mkdirSync(dirname(resolvedHashFile), { recursive: true })
+      writeFileSync(resolvedHashFile, `${contentHash}\n`, 'utf8')
+    }
 
     return {
+      changed: !unchanged,
+      skipped: false,
+      contentHash,
       sql,
       statements,
       statementCount: statements.length,
@@ -300,15 +360,24 @@ if (invokedDirectly) {
   const dbPath = parseFlag(argv, '--db', undefined)
   const sourcePath = parseFlag(argv, '--source', process.env.SZMS_SOURCE_PATH ?? DEFAULT_SOURCE)
   const outPath = toStdout ? null : parseFlag(argv, '--out', DEFAULT_OUT)
+  const ifChanged = hasFlag(argv, '--if-changed')
+  const previousHash = parseFlag(argv, '--previous-hash', null)
+  const hashFile = parseFlag(argv, '--hash-file', null)
 
   const result = exportD1Sql({
     ...(dbPath ? { dbPath } : { sourcePath }),
     outPath,
+    ifChanged,
+    previousHash,
+    hashFile,
   })
-  if (toStdout) {
+  if (result.skipped) {
+    console.error(`源数据未变化（source_content_hash=${result.contentHash}），已跳过 D1 SQL 导出`)
+  } else if (toStdout) {
     process.stdout.write(result.sql)
   } else {
     console.log('已生成 Cloudflare D1 增量同步 SQL：')
+    console.log(`  contentHash=${result.contentHash}`)
     console.log(`  shops=${result.counts.shops} (total=${result.counts.totalShops}, mergedAlias=${result.counts.aliasStubShops}) recommendations=${result.counts.recommendations} reports=${result.counts.reports}`)
     console.log(`  statements=${result.statementCount} size=${(result.bytes / 1024).toFixed(1)} KB`)
     console.log(`  file=${result.outPath}`)

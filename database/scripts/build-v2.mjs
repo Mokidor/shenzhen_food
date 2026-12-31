@@ -1,11 +1,10 @@
 /**
  * Build the v2 runtime database from the source snapshot.
  *
- * Source rows are normalized by build-db.mjs (kept as the legacy snapshot
- * builder), then split into canonical shops (including BRAND_ALIASES merged
- * stubs), recommendation rows and reports. This builder refuses to overwrite
- * a database that already contains community/user data (fail-closed on lock or
- * I/O errors).
+ * Source rows are still normalized by build-db.mjs (kept as the legacy
+ * snapshot builder), then split into canonical shops (including upstream
+ * BRAND_ALIASES merged stubs), recommendation rows and reports. This builder
+ * refuses to overwrite a database that already contains community/user/guest data.
  */
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs'
@@ -14,6 +13,7 @@ import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 
 import { buildDatabase } from './build-db.mjs'
+import { BRAND_ALIASES, canonicalSourceContentJson } from '../lib/sheet-normalize.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const DEFAULT_SOURCE = resolve(HERE, '../source/sheet-data.json')
@@ -26,14 +26,6 @@ const BROAD_REPORT_PREFIXES = [
   ['深圳所有', 'brand'],
   ['地铁站所有', 'area'],
 ]
-
-// Confirmed brand aliases. Keys are v1 normalized_name values. The old alias
-// shop is kept as a merged stub so existing links still resolve, while its
-// recommendations move to the canonical shop.
-const BRAND_ALIASES = new Map([
-  ['1点点', { name: '一点点', normalized: '一点点' }],
-  ['瑞星咖啡', { name: '瑞幸咖啡', normalized: '瑞幸咖啡' }],
-])
 
 const COMMUNITY_TABLES = [
   'users',
@@ -75,10 +67,10 @@ function reportTargetKind(warning) {
 }
 
 /**
- * Fail-closed check for existing community or user-origin data.
- * Only empty or provably non-SQLite files are treated as replaceable; lock
- * conflicts (`SQLITE_BUSY`) and I/O errors are rethrown so a live DB is never
- * silently overwritten.
+ * Fail-closed check for existing community, user-origin, or guest interaction
+ * data. Only empty or provably non-SQLite files are treated as replaceable;
+ * lock conflicts (`SQLITE_BUSY`) and I/O errors are rethrown so a live DB is
+ * never silently destroyed.
  */
 export function hasCommunityData(dbPath) {
   if (!existsSync(dbPath)) return false
@@ -430,6 +422,23 @@ export function buildV2Database(options = {}) {
       )
     }
 
+    const contentHash = createHash('sha256')
+      .update(canonicalSourceContentJson({
+        appMeta: shadow.prepare('SELECT key, value FROM app_meta').all(),
+        categories: shadow.prepare('SELECT key, label, description, sort_order FROM categories').all(),
+        districts: shadow.prepare('SELECT name, sort_order, kind FROM districts').all(),
+        sourceTabs: shadow.prepare('SELECT id, name, kind, cells, rows FROM source_tabs').all(),
+        tips: shadow.prepare('SELECT id, source_row, method, name, icon, example, description, raw FROM tips').all(),
+        actions: shadow.prepare('SELECT id, store, action, district, source_row, matched_place_id, raw FROM actions').all(),
+        likesEntries: shadow.prepare('SELECT id, name, normalized_name, district, likes, source_row FROM likes_entries').all(),
+        aboutNotes: shadow.prepare('SELECT id, kind, position, payload FROM about_notes').all(),
+        shops: shadow.prepare('SELECT * FROM shops').all(),
+        recommendations: shadow.prepare('SELECT * FROM recommendations').all(),
+        reports: shadow.prepare('SELECT * FROM reports').all(),
+      }))
+      .digest('hex')
+    shadow.prepare("INSERT OR REPLACE INTO app_meta(key, value) VALUES ('source_content_hash', ?)").run(contentHash)
+
     shadow.exec('COMMIT')
     inTransaction = false
     shadow.close()
@@ -450,6 +459,7 @@ export function buildV2Database(options = {}) {
       reports: warnings.length,
       blackOnlyShops: specificWarningGroups.size,
       brandShops: [...shopsByGroup.values()].filter((group) => group.brandLevel).length,
+      contentHash,
     }
   } catch (error) {
     if (inTransaction) {
@@ -469,5 +479,6 @@ if (invokedDirectly) {
   console.log('已构建 v2 数据库：')
   console.log(`  shops=${result.shops} (active, brand=${result.brandShops}, blackOnly=${result.blackOnlyShops}, mergedAlias=${result.aliasStubShops})`)
   console.log(`  recommendations=${result.recommendations} reports=${result.reports}`)
+  console.log(`  contentHash=${result.contentHash}`)
   console.log(`  file=${DEFAULT_DATABASE}`)
 }
