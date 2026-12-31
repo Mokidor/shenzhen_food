@@ -8,11 +8,11 @@ _headers                      Cloudflare Pages / Workers Static Assets 安全响
 .assetsignore                 Workers Static Assets 上传忽略列表（排除 test/、README、Pages 子目录 404）
 src/404.html, assets/404.html Cloudflare Pages 静态子目录 404，保留根 SPA 回退同时让缺失资源返回 404
 src/main.js                   构建 header/main/底栏/footer，挂路由
-src/router.js                 History API、链接拦截（放行 /api 与 /go）、404、按路由加载页面、滚动/焦点
+src/router.js                 History API、链接拦截（放行 /api 与 /go）、404、按路由动态加载页面、滚动/焦点
 src/api.js                    /api/* 请求
 src/components/               搜索联想、分段、视图切换、分页、卡片、骨架/空态、数字滚动、抽选弹层（按需）、管理员同步卡片（按需）、壳
-src/pages/                    home / explore / place / warnings / tips / dashboard / about / workspace / notFound
-src/lib/                      dom、图标、格式化、同步摘要、反馈汇总、分页窗口、高亮、explore URL 状态、微信渠道、主题、toast
+src/pages/                    home / districts / explore / place / warnings / tips / dashboard / about / workspace / notFound
+src/lib/                      dom、图标、格式化、区域分布统计、同步摘要、反馈汇总、分页窗口、高亮、explore URL 状态、微信渠道、主题、toast
 src/styles/                   tokens / base / layout / components / pages / workspace / mobile
 assets/favicon.svg
 test/helpers.test.mjs         纯函数与静态配置测试
@@ -20,9 +20,10 @@ test/performance.test.mjs     首屏 JS 依赖预算测试
 ```
 
 - 主题：`data-theme="light|dark"`，由 `theme-init.js` 在样式绘制前设置并同步 `meta[name="theme-color"]`；切换写入 `localStorage`。
-- 路由：`/`、`/explore`、`/place/:id`、`/warnings`、`/tips`、`/dashboard`、`/about`、`/workspace`（`/login` 同义）；未知地址显示 404。`/place/:id` 返回店铺聚合详情，多条推荐时展示全部推荐记录。页面模块用动态 `import()` 按路由加载，首屏只下载当前路由需要的页面和依赖。
+- 路由：`/`、`/districts`、`/explore`、`/place/:id`、`/warnings`、`/tips`、`/dashboard`、`/about`、`/workspace`（`/login` 同义）；未知地址显示 404。`/place/:id` 返回店铺聚合详情，多条推荐时展示全部推荐记录。页面模块用动态 `import()` 按路由加载，首屏只下载当前路由需要的页面和依赖。
+- 区域分布：`/districts` 独立承接深圳各区实时美食区域分布块（`lib/districtBoard.js`），区分市区各区与深圳市外/深汕合作区及非分区板块，并在顶栏/页脚/移动端底栏提供独立入口。
 - 返回位置：`history.scrollRestoration = 'manual'`；每个 history 条目用 `history.state.scrollKey` 保存滚动位置。浏览器返回/前进时，列表页在内容加载完成（页面调用 `ctx.markReady()`）后恢复原来的滚动位置；打开新页面仍从顶部开始，用户主动滚动会取消待恢复的跳转。
-- 今天吃什么：首页 Hero 圆盘和快捷词旁的按钮都能打开抽选弹层；弹层模块（`components/randomPicker.js`）按需加载，调用 `/api/random`，支持全部类别/全部区域，或只选一个类别和一个区域；结果可再抽一次或进入详情。
+- 今天吃什么：首页 Hero 圆盘、首页热词旁与 `/districts` 热词旁的按钮都能打开抽选弹层；弹层模块（`components/randomPicker.js`）按需加载，调用 `/api/random`，支持全部类别/全部区域，或只选一个类别和一个区域；结果可再抽一次或进入详情。
 - 会话：`src/session.js` 统一维护 `/api/auth/me` 状态（带版本号防竞态）；写接口带 `X-SZMS-CSRF: 1` 头。
 - 搜索联想：最多 6 条、输入防抖、AbortController 取消、`role=combobox/listbox`；默认不预选第 1 项以保留自由词回车提交，方向键/点击选中直接检索；选中时取消待触发防抖避免面板重弹；数据来自 `/api/suggest`；搜到具体推荐时建议文字会带上那道品名/菜名（“店名 · 品名”）。
 - 登录与工作台：工作台保留邀请码登录；微信登录按环境自动选择服务号网页授权（微信内）或网站应用扫码（PC），首次登录自动注册成员，邀请码可绑定预建角色账号；登录后可绑定微信，备用登录码按需生成/重置；管理员可在用户列表为其他用户生成或重置登录码（新码只显示一次，旧码立即失效）；成员列表每页 10 人并复用 `components/pager.js` 分页；管理员按需懒加载 `components/adminSyncCard.js` 查看与触发腾讯文档增量同步（`/api/admin/sync`）。

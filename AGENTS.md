@@ -36,7 +36,7 @@ pnpm test
 | 运行库为 WAL；在线备份完整可用、包含社区数据、按保留期清理旧备份；服务可定时自动备份；启动校验旧库 schema 并给出清晰迁移提示 | `database/test/backup.test.mjs`、`backend/test/cloudflare.test.mjs` |
 | 页面反馈展示：详情页在每条推荐上提供夯/拉评价按钮（登录与游客均可直接点击），整店提供独立「打卡」按钮；单条推荐 夯 = 原表点赞 + 原表夯 + 网站夯，拉 = 原表拉 + 网站拉；整店 打卡 = 夯 + 拉 + 网站打卡（网站打卡为独立「去过打卡」计数）；`夯最多` 排序包含原表点赞与网站夯 | `frontend/test/helpers.test.mjs`、`backend/test/api.test.mjs`、`backend/test/community.test.mjs` |
 | 地图按钮通过 `/go/map/:id` 解析百度首条结果坐标并居中，失败退回百度墨卡托（BD09MC）城市中心链接（或直接打开源表显式短链并保 ASCII 安全），避免海上空白中心和额外中心标记；分页窗口始终包含当前页；搜索高亮不区分大小写；Explore 的 URL 状态可往返并丢弃非法参数（含非法 `district`） | `backend/test/api.test.mjs`、`frontend/test/helpers.test.mjs` |
-| 首屏静态 JS 依赖图不超过 90KB 预算，路由页面必须动态加载，今天吃什么弹层（`randomPicker.js`）与管理员同步卡片（`adminSyncCard.js`）必须按需加载，不能塞回入口模块 | `frontend/test/performance.test.mjs` |
+| 首屏静态 JS 依赖图不超过 90KB 预算，路由页面（含独立 `/districts` 区域分布页）必须动态加载，今天吃什么弹层（`randomPicker.js`）与管理员同步卡片（`adminSyncCard.js`）必须按需加载，不能塞回入口模块 | `frontend/test/performance.test.mjs` |
 | 静态资源提供 ETag/Last-Modified，条件请求返回 304 且不重传响应体；Cloudflare `_headers` 与 `app.mjs` `CSP` 精确一致 | `backend/test/api.test.mjs`、`frontend/test/helpers.test.mjs` |
 | 读缓存（meta、stats、列表、详情、联想等）在 SQLite `data_version` 变化后失效，投票/打卡等写入后能读到新数据 | `backend/test/community.test.mjs` |
 | 今天吃什么随机接口按类别/区域筛选，能排除上一家；只有唯一候选时回退，空结果安全 | `backend/test/api.test.mjs`、`backend/test/cloudflare.test.mjs` |

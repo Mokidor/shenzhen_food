@@ -4,6 +4,7 @@ import { SOURCE_URL } from '../config.js'
 
 const NAV_ITEMS = [
   { route: 'home', href: '/', label: '首页' },
+  { route: 'districts', href: '/districts', label: '区域分布' },
   { route: 'explore', href: '/explore', label: '美食检索' },
   { route: 'warnings', href: '/warnings', label: '避雷榜' },
   { route: 'tips', href: '/tips', label: '省钱攻略' },
@@ -13,6 +14,7 @@ const NAV_ITEMS = [
 
 const MOBILE_ITEMS = [
   { route: 'home', href: '/', label: '首页', icon: 'home' },
+  { route: 'districts', href: '/districts', label: '区域', icon: 'compass' },
   { route: 'explore', href: '/explore', label: '检索', icon: 'search' },
   { route: 'warnings', href: '/warnings', label: '避雷', icon: 'alert' },
   { route: 'tips', href: '/tips', label: '省钱', icon: 'wallet' },

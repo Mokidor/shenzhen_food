@@ -18,7 +18,8 @@
    - **反馈口径**：单条推荐维持 `夯 = 原表点赞 + 原表夯 + 网站夯`、`拉 = 原表拉 + 网站拉`；整店总计为 `打卡 = 夯 + 拉 + 网站打卡`（「网站打卡」为独立「去过打卡」计数，与单菜夯/拉独立统计并已在界面注明）；
    - **游客防刷与限流**：`szms_guest` Cookie 采用 Web Crypto **HMAC-SHA256 签名**（`v1.<32B>.<hmac>`，数据库只存 `SHA-256` 哈希，伪造 Cookie 拒认）；内置每 IP 内存滑动窗口限流（默认每 IP 10 分钟最多签发 3 个新游客标识、每分钟最多 20 次游客写请求，超限返回 `429 rate_limited` 且 **0 次 D1 写入**）；支持可选服务端 Cloudflare Turnstile 校验（`SZMS_TURNSTILE_SECRET_KEY`）。
      > **生产限流建议**：单 Worker isolate 内存限流无法跨全球 PoP 共享。生产部署建议务必设置强随机 Secret `SZMS_GUEST_SECRET`，并在 Cloudflare Dashboard 为 `/api/recommendations/*/vote` 与 `/api/shops/*/checkin` 配置 **WAF Rate Limiting 规则**（或按需开启 Turnstile；开启前端 Turnstile 小部件时需在 CSP `script-src` 中放行 `https://challenges.cloudflare.com`）。
-3. **支持腾讯文档更新后自动增量同步**：腾讯文档无官方 Webhook 推送机制，采用**定时轮询 + 跨 locale 码点稳定的规范化 SHA-256 哈希比对（`app_meta.source_content_hash`）+ 精准增量 Diff**。无变更时严格 **0 次 D1 写入**；有变更时第 0 句执行原子 CAS 守卫防并发覆盖，`sort_order` 写绝对值，自动复活重现的 `hidden` 源店铺（仅保留 `merged` 状态），拦截大面积异常隐藏，并清理源表已删除的 `app_meta` 键。
+3. **独立「区域分布」标签页 `/districts`**：首页保留原有 Hero、检索入口与官方懒加载「今天吃什么」，同时新增独立动态懒加载路由 `/districts` 展示基于 `/api/meta` 实时数据的深圳 10 个行政区分布块与拓展区（不破坏 90KB 首屏性能预算）。
+4. **支持腾讯文档更新后自动增量同步**：腾讯文档无官方 Webhook 推送机制，采用**定时轮询 + 跨 locale 码点稳定的规范化 SHA-256 哈希比对（`app_meta.source_content_hash`）+ 精准增量 Diff**。无变更时严格 **0 次 D1 写入**；有变更时第 0 句执行原子 CAS 守卫防并发覆盖，`sort_order` 写绝对值，自动复活重现的 `hidden` 源店铺（仅保留 `merged` 状态），拦截大面积异常隐藏，并清理源表已删除的 `app_meta` 键。
 
 ---
 
