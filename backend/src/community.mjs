@@ -8,6 +8,8 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 
+export { createAsyncCommunityStore } from './community-core.mjs'
+
 const ROLES = new Set(['member', 'reviewer', 'admin'])
 const WECHAT_CHANNELS = new Set(['service_account', 'website_app'])
 const CATEGORIES = new Set(['food', 'drink', 'snack', 'entertainment'])

@@ -1,5 +1,7 @@
 # 部署：Docker Compose + 宿主机 Caddy
 
+> **需要无服务器部署？** 本项目同时支持 **Cloudflare Workers / Pages + D1 + R2**（零第三方依赖），完整步骤见 [docs/CLOUDFLARE.md](CLOUDFLARE.md)。
+>
 > **宿主机必须有 Caddy（或等价反向代理）。** [docker-compose.yml](../docker-compose.yml) 只启动 Node 应用，不包含 Caddy，也不处理域名解析和 TLS 证书。Compose 只把应用发布到宿主机 `127.0.0.1:43118`，由宿主机 Caddy 对外提供 `https://szms.agentloom.cn`。
 
 ## 拓扑

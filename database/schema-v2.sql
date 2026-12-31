@@ -149,6 +149,7 @@ CREATE TABLE submissions (
 
 CREATE INDEX idx_submissions_status ON submissions(status, created_at);
 CREATE INDEX idx_submissions_submitter ON submissions(submitter_user_id, created_at);
+CREATE INDEX idx_submissions_submitter_status ON submissions(submitter_user_id, status);
 
 -- ---------------------------------------------------------------------------
 -- Content: shops and contribution records
@@ -281,6 +282,7 @@ CREATE TABLE recommendation_votes (
 );
 
 CREATE INDEX idx_recommendation_votes_recommendation ON recommendation_votes(recommendation_id);
+CREATE INDEX idx_recommendation_votes_rec_value ON recommendation_votes(recommendation_id, value);
 
 -- Shop-level votes captured before per-recommendation voting. They could not
 -- be attributed to one specific dish and stay read-only; new votes never
@@ -294,6 +296,7 @@ CREATE TABLE legacy_shop_votes (
 );
 
 CREATE INDEX idx_legacy_shop_votes_shop ON legacy_shop_votes(shop_id);
+CREATE INDEX idx_legacy_shop_votes_shop_value ON legacy_shop_votes(shop_id, value);
 
 -- One public text review per logged-in user per shop. Reviews appear
 -- immediately; owners can edit/withdraw them and admins can hide them.

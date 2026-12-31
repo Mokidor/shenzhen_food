@@ -420,6 +420,11 @@ test('serves SPA shell, ETag/304, rejects bad URLs/HEAD/405/POST-404-before-JSON
   assert.equal(headMissing.response.status, 404)
   assert.equal(await headMissing.response.text(), '')
 
+  for (const blocked of ['/_headers', '/_redirects', '/_routes.json', '/.assetsignore', '/src/404.html', '/assets/404.html']) {
+    const res = await get(blocked)
+    assert.equal(res.response.status, 404, `${blocked} must return 404`)
+  }
+
   const asset = await fetch(`${baseUrl}/src/main.js`)
   const etag = asset.headers.get('etag')
   assert.ok(etag, 'static assets have an ETag')

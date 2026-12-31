@@ -182,3 +182,31 @@ test('countRoll uses exact 5% per-cell percentage transform', async () => {
   const rollSource = readFileSync(fileURLToPath(new URL('../src/components/countRoll.js', import.meta.url)), 'utf8')
   assert.match(rollSource, /translateY\(\$\{-\(target \* 5\)\}%\)/)
 })
+
+test('Cloudflare static asset config matches backend CSP verbatim and excludes non-runtime files', async () => {
+  const { existsSync, readFileSync } = await import('node:fs')
+  const { fileURLToPath } = await import('node:url')
+  const { CSP } = await import('../../backend/src/app.mjs')
+  const frontendRoot = fileURLToPath(new URL('..', import.meta.url))
+
+  assert.equal(existsSync(`${frontendRoot}/_redirects`), false)
+  assert.equal(existsSync(`${frontendRoot}/404.html`), false)
+  assert.equal(existsSync(`${frontendRoot}/src/404.html`), true)
+  assert.equal(existsSync(`${frontendRoot}/assets/404.html`), true)
+
+  const headers = readFileSync(`${frontendRoot}/_headers`, 'utf8')
+  assert.match(headers, /^\/\*\r?\n/m)
+  assert.match(headers, /X-Content-Type-Options:\s*nosniff/)
+  assert.match(headers, /Referrer-Policy:\s*strict-origin-when-cross-origin/)
+  assert.match(headers, /X-Frame-Options:\s*SAMEORIGIN/)
+  assert.match(headers, /Permissions-Policy:\s*camera=\(\), microphone=\(\), geolocation=\(\)/)
+  const cspMatch = headers.match(/^\s*Content-Security-Policy:\s*(.+?)\s*$/m)
+  assert.ok(cspMatch, '_headers must declare Content-Security-Policy')
+  assert.equal(cspMatch[1], CSP, '_headers CSP must equal backend/src/app.mjs CSP verbatim')
+
+  const ignore = readFileSync(`${frontendRoot}/.assetsignore`, 'utf8')
+  assert.match(ignore, /^test\/$/m)
+  assert.match(ignore, /^README\.md$/m)
+  assert.match(ignore, /^src\/404\.html$/m)
+  assert.match(ignore, /^assets\/404\.html$/m)
+})

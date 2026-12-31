@@ -1,0 +1,798 @@
+/**
+ * Unified Web Standard Fetch API application handler for `/api/*` and `/go/map/:id`
+ * on the 23-table v2 schema.
+ *
+ * Shared by:
+ * - Cloudflare Workers (`worker/index.mjs`)
+ * - Cloudflare Pages Functions (`functions/api/[[path]].js`, `functions/go/map/[id].js`)
+ * - Local Node HTTP server (`backend/src/server.mjs`)
+ *
+ * Zero node:* imports.
+ */
+import { buildCenteredMapLink, buildMapLink, hasExplicitMapLink } from '../../frontend/src/lib/map.js'
+import { createR2Backup, getR2Backup, listR2Backups } from './r2-backup.mjs'
+
+export const SESSION_COOKIE = 'szms_session'
+export const OAUTH_STATE_COOKIE = 'szms_oauth_state'
+export const OAUTH_STATE_SECONDS = 10 * 60
+export const SESSION_MAX_AGE_SECONDS = 30 * 24 * 60 * 60
+export const MAX_JSON_BYTES = 64 * 1024
+
+export const SECURITY_HEADERS = Object.freeze({
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'X-Frame-Options': 'SAMEORIGIN',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+})
+
+export const CSP = [
+  "default-src 'self'",
+  "base-uri 'self'",
+  "object-src 'none'",
+  "frame-ancestors 'self'",
+  "img-src 'self' data:",
+  "style-src 'self' 'unsafe-inline'",
+  "script-src 'self'",
+  "connect-src 'self'",
+  "font-src 'self'",
+].join('; ')
+
+export const BLOCKED_STATIC_PATHS = new Set([
+  '/_headers',
+  '/_redirects',
+  '/_routes.json',
+  '/.assetsignore',
+  '/src/404.html',
+  '/assets/404.html',
+])
+
+export function isBlockedStaticPath(pathname) {
+  const normalized = String(pathname ?? '').replace(/\/+/g, '/')
+  return BLOCKED_STATIC_PATHS.has(normalized)
+}
+
+export function hasFileExtension(pathname) {
+  const segment = String(pathname ?? '').split('/').pop() ?? ''
+  const dot = segment.lastIndexOf('.')
+  return dot > 0 && dot < segment.length - 1
+}
+
+function apiError(status, code, message, extra = null) {
+  const error = new Error(message)
+  error.status = status
+  error.code = code
+  error.expose = true
+  if (extra?.details) error.details = extra.details
+  if (extra?.headers) error.headers = extra.headers
+  return error
+}
+
+function decodePath(segment) {
+  try {
+    return decodeURIComponent(segment)
+  } catch {
+    return null
+  }
+}
+
+function parseCookies(request) {
+  const header = request.headers.get('cookie') ?? ''
+  const cookies = Object.create(null)
+  for (const part of header.split(';')) {
+    const index = part.indexOf('=')
+    if (index < 0) continue
+    const key = part.slice(0, index).trim()
+    const value = part.slice(index + 1).trim()
+    if (key) cookies[key] = value
+  }
+  return cookies
+}
+
+function requestIsSecure(request, url) {
+  const forwarded = String(request.headers.get('x-forwarded-proto') ?? '').split(',')[0].trim().toLowerCase()
+  return forwarded === 'https' || url.protocol === 'https:'
+}
+
+function buildCookieHeader(name, value, maxAgeSeconds, secure, path = '/') {
+  const parts = [
+    `${name}=${value}`,
+    `Path=${path}`,
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${maxAgeSeconds}`,
+  ]
+  if (maxAgeSeconds === 0) parts.push('Expires=Thu, 01 Jan 1970 00:00:00 GMT')
+  if (secure) parts.push('Secure')
+  return parts.join('; ')
+}
+
+function normalizeHost(hostHeader, protocol) {
+  const raw = String(hostHeader ?? '').split(',')[0].trim().toLowerCase()
+  if (!raw) return ''
+  try {
+    const parsed = new URL(`${protocol === 'https:' ? 'https' : 'http'}://${raw}`)
+    return parsed.host.toLowerCase()
+  } catch {
+    return ''
+  }
+}
+
+function requireCsrf(request, url) {
+  if (request.headers.get('x-szms-csrf') !== '1') {
+    throw apiError(403, 'csrf_failed', '请求缺少同源校验标记')
+  }
+  const origin = request.headers.get('origin')
+  if (origin) {
+    let parsedOrigin = null
+    try {
+      parsedOrigin = new URL(origin)
+    } catch {
+      parsedOrigin = null
+    }
+    if (!parsedOrigin || (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:')) {
+      throw apiError(403, 'origin_mismatch', '请求来源不匹配')
+    }
+    const requestProto = requestIsSecure(request, url) ? 'https:' : 'http:'
+    const rawHost = request.headers.get('x-forwarded-host') || request.headers.get('host') || url.host
+    const expectedHost = normalizeHost(rawHost, requestProto)
+    if (!expectedHost || parsedOrigin.host.toLowerCase() !== expectedHost) {
+      throw apiError(403, 'origin_mismatch', '请求来源不匹配')
+    }
+  }
+}
+
+async function readJsonBody(request, { maxBytes = MAX_JSON_BYTES, optional = false } = {}) {
+  const rawType = String(request.headers.get('content-type') ?? '')
+  const mediaType = rawType.split(';')[0].trim().toLowerCase()
+  if (!mediaType) {
+    if (optional) return {}
+    throw apiError(415, 'unsupported_media_type', '请求体必须是 JSON')
+  }
+  if (mediaType !== 'application/json') {
+    throw apiError(415, 'unsupported_media_type', '请求体必须是 JSON')
+  }
+
+  const contentLength = Number.parseInt(request.headers.get('content-length') ?? '', 10)
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    throw apiError(413, 'payload_too_large', '请求体过大')
+  }
+
+  let bytes
+  if (request.body && typeof request.body.getReader === 'function') {
+    const reader = request.body.getReader()
+    const chunks = []
+    let total = 0
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (!value) continue
+        total += value.byteLength
+        if (total > maxBytes) {
+          try { await reader.cancel() } catch { /* ignore */ }
+          throw apiError(413, 'payload_too_large', '请求体过大')
+        }
+        chunks.push(value)
+      }
+    } finally {
+      try { reader.releaseLock() } catch { /* ignore */ }
+    }
+    bytes = new Uint8Array(total)
+    let offset = 0
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset)
+      offset += chunk.byteLength
+    }
+  } else {
+    const buf = new Uint8Array(await request.arrayBuffer())
+    if (buf.byteLength > maxBytes) {
+      throw apiError(413, 'payload_too_large', '请求体过大')
+    }
+    bytes = buf
+  }
+
+  if (bytes.byteLength === 0) return {}
+
+  let parsed
+  try {
+    parsed = JSON.parse(new TextDecoder('utf-8', { fatal: false }).decode(bytes))
+  } catch {
+    throw apiError(400, 'invalid_json', '请求体不是有效的 JSON')
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw apiError(400, 'invalid_json', '请求体必须是 JSON 对象')
+  }
+  return parsed
+}
+
+function jsonResponse(status, body, { headOnly = false, headers: extraHeaders = null } = {}) {
+  const payload = JSON.stringify(body)
+  const headers = new Headers({
+    ...SECURITY_HEADERS,
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  })
+  if (extraHeaders) {
+    for (const [key, value] of Object.entries(extraHeaders)) {
+      if (Array.isArray(value)) {
+        for (const item of value) headers.append(key, item)
+      } else if (value !== undefined && value !== null) {
+        headers.set(key, value)
+      }
+    }
+  }
+  return new Response(headOnly ? null : payload, { status, headers })
+}
+
+function textResponse(status, text, { headOnly = false, headers: extraHeaders = null } = {}) {
+  const headers = new Headers({
+    ...SECURITY_HEADERS,
+    'Content-Type': 'text/plain; charset=utf-8',
+  })
+  if (extraHeaders) {
+    for (const [key, value] of Object.entries(extraHeaders)) {
+      if (value !== undefined && value !== null) headers.set(key, value)
+    }
+  }
+  return new Response(headOnly ? null : text, { status, headers })
+}
+
+function redirectResponse(location, extraHeaders = null) {
+  const headers = new Headers({
+    ...SECURITY_HEADERS,
+    Location: location,
+    'Cache-Control': 'no-store',
+  })
+  if (extraHeaders) {
+    for (const [key, value] of Object.entries(extraHeaders)) {
+      if (Array.isArray(value)) {
+        for (const item of value) headers.append(key, item)
+      } else if (value !== undefined && value !== null) {
+        headers.set(key, value)
+      }
+    }
+  }
+  return new Response(null, { status: 302, headers })
+}
+
+function sanitizeRedirectUrl(candidate, fallbackItem) {
+  try {
+    const parsed = new URL(String(candidate ?? ''))
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.href
+    }
+  } catch {
+    // Fall through to city-center fallback.
+  }
+  try {
+    return new URL(buildMapLink({ ...fallbackItem, address: '' })).href
+  } catch {
+    return 'https://map.baidu.com/'
+  }
+}
+
+/**
+ * Create the Web Standard Fetch handler for `/api/*` and `/go/map/:id`.
+ */
+export function createFetchHandler({
+  repository,
+  community,
+  mapResolver,
+  wechatClient = null,
+  publicOrigin: configuredPublicOrigin = '',
+  r2 = null,
+  backupAdapter = null,
+  backupKeepDays = 30,
+}) {
+  const wechat = wechatClient ?? {
+    channels: () => ({ service_account: false, website_app: false }),
+    authorizationUrl: () => { throw new Error('微信登录通道尚未配置') },
+    exchangeCode: async () => { throw new Error('微信登录通道尚未配置') },
+  }
+
+  function resolvePublicOrigin(request, url) {
+    if (configuredPublicOrigin) return String(configuredPublicOrigin).replace(/\/+$/, '')
+    const proto = requestIsSecure(request, url) ? 'https' : 'http'
+    const rawHost = request.headers.get('x-forwarded-host') || request.headers.get('host') || url.host
+    const host = normalizeHost(rawHost, `${proto}:`) || url.host
+    return `${proto}://${host}`
+  }
+
+  async function currentUser(request) {
+    const token = parseCookies(request)[SESSION_COOKIE] || ''
+    return token ? community.getSessionUser(token) : null
+  }
+
+  async function requireUser(request, roles = []) {
+    const user = await currentUser(request)
+    if (!user) throw apiError(401, 'unauthenticated', '请先登录')
+    if (roles.length > 0 && !roles.includes(user.role)) {
+      throw apiError(403, 'forbidden', '没有权限执行这个操作')
+    }
+    return user
+  }
+
+  async function handleWechatCallback(request, url) {
+    const secure = requestIsSecure(request, url)
+    const clearState = buildCookieHeader(OAUTH_STATE_COOKIE, '', 0, secure, '/api/auth/wechat')
+    const redirectError = (code) => redirectResponse(
+      `/workspace?wechat_error=${encodeURIComponent(code || 'wechat_failed')}`,
+      { 'Set-Cookie': clearState },
+    )
+
+    try {
+      const state = url.searchParams.get('state') || ''
+      const stateCookie = parseCookies(request)[OAUTH_STATE_COOKIE] || ''
+      if (!state || !stateCookie || state !== stateCookie) {
+        return redirectError('state_invalid')
+      }
+      const oauth = await community.consumeOAuthState(state)
+      if (!oauth) {
+        return redirectError('state_invalid')
+      }
+      if (!wechat.channels()[oauth.channel]) {
+        return redirectError('wechat_not_configured')
+      }
+      if (oauth.mode === 'bind') {
+        const viewer = await currentUser(request)
+        if (!viewer || viewer.id !== oauth.userId) {
+          return redirectError('bind_session_mismatch')
+        }
+      }
+      const code = url.searchParams.get('code') || ''
+      if (!code) {
+        return redirectError('access_denied')
+      }
+      const identity = await wechat.exchangeCode({ channel: oauth.channel, code })
+      if (oauth.mode === 'bind') {
+        const viewer = await currentUser(request)
+        if (!viewer || viewer.id !== oauth.userId) {
+          return redirectError('bind_session_mismatch')
+        }
+        await community.bindWechatIdentity({
+          userId: viewer.id,
+          channel: oauth.channel,
+          appId: identity.appId,
+          openid: identity.openid,
+          unionid: identity.unionid,
+          nickname: identity.nickname,
+          avatarUrl: identity.avatarUrl,
+        })
+        return redirectResponse('/workspace', { 'Set-Cookie': clearState })
+      }
+      const session = await community.loginWithWechat({
+        channel: oauth.channel,
+        appId: identity.appId,
+        openid: identity.openid,
+        unionid: identity.unionid,
+        nickname: identity.nickname,
+        avatarUrl: identity.avatarUrl,
+        inviteId: oauth.inviteId,
+      })
+      const sessionCookie = buildCookieHeader(SESSION_COOKIE, session.token, SESSION_MAX_AGE_SECONDS, secure)
+      return redirectResponse('/workspace', { 'Set-Cookie': [clearState, sessionCookie] })
+    } catch (error) {
+      return redirectError(error?.code || 'wechat_failed')
+    }
+  }
+
+  async function handleApiGetOrHead(request, url, pathname, headOnly) {
+    const query = Object.fromEntries(url.searchParams)
+
+    if (pathname === '/api/health') {
+      const ok = await repository.ping()
+      if (!ok) {
+        return jsonResponse(503, {
+          ok: false,
+          service: 'szms',
+          error: { code: 'db_unavailable', message: '数据库不可用' },
+        }, { headOnly })
+      }
+      return jsonResponse(200, { ok: true, service: 'szms', time: new Date().toISOString() }, { headOnly })
+    }
+
+    if (pathname === '/api/auth/providers') {
+      return jsonResponse(200, { wechat: wechat.channels() }, { headOnly })
+    }
+
+    if (pathname === '/api/auth/wechat/callback') {
+      if (headOnly) {
+        return jsonResponse(405, {
+          error: { code: 'method_not_allowed', message: '微信回调只支持 GET' },
+        }, { headOnly: true, headers: { Allow: 'GET' } })
+      }
+      return handleWechatCallback(request, url)
+    }
+
+    if (pathname === '/api/auth/me') {
+      return jsonResponse(200, { user: await currentUser(request) }, { headOnly })
+    }
+
+    if (pathname === '/api/admin/users') {
+      await requireUser(request, ['admin'])
+      return jsonResponse(200, { users: await community.listUsers() }, { headOnly })
+    }
+
+    if (pathname === '/api/admin/reviews') {
+      await requireUser(request, ['admin'])
+      return jsonResponse(200, { reviews: await community.listAdminReviews() }, { headOnly })
+    }
+
+    if (pathname === '/api/admin/backups') {
+      await requireUser(request, ['admin'])
+      if (!r2) {
+        return jsonResponse(200, { configured: false, backups: [] }, { headOnly })
+      }
+      const backups = await listR2Backups(r2, { limit: query.limit })
+      return jsonResponse(200, { configured: true, backups }, { headOnly })
+    }
+
+    const backupMatch = pathname.match(/^\/api\/admin\/backups\/([^/]+)$/)
+    if (backupMatch) {
+      await requireUser(request, ['admin'])
+      const name = decodePath(backupMatch[1])
+      if (name === null) {
+        return jsonResponse(400, { error: { code: 'bad_request', message: '无效的备份文件名' } }, { headOnly })
+      }
+      if (!r2) {
+        return jsonResponse(503, { error: { code: 'r2_not_configured', message: '当前环境未配置 R2 备份存储' } }, { headOnly })
+      }
+      const { invalid, backup } = await getR2Backup(r2, name)
+      if (invalid) {
+        return jsonResponse(400, { error: { code: 'bad_request', message: '无效的备份文件名' } }, { headOnly })
+      }
+      if (!backup) {
+        return jsonResponse(404, { error: { code: 'not_found', message: '找不到这个备份文件' } }, { headOnly })
+      }
+      const headers = new Headers({
+        ...SECURITY_HEADERS,
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Disposition': `attachment; filename="${backup.name}"`,
+        'Cache-Control': 'no-store',
+      })
+      return new Response(headOnly ? null : backup.body, { status: 200, headers })
+    }
+
+    if (pathname === '/api/shop-options') {
+      return jsonResponse(200, { shops: await repository.listShopOptions() }, { headOnly })
+    }
+
+    if (pathname === '/api/submissions') {
+      const user = await requireUser(request)
+      const submissions = await community.listSubmissions({
+        viewerId: user.id,
+        status: query.status ?? '',
+      })
+      return jsonResponse(200, { submissions, total: submissions.length }, { headOnly })
+    }
+
+    if (pathname === '/api/meta') {
+      return jsonResponse(200, await repository.getMeta(), { headOnly })
+    }
+
+    if (pathname === '/api/items') {
+      const viewer = await currentUser(request)
+      return jsonResponse(200, await repository.listItems(query, viewer?.id ?? null), { headOnly })
+    }
+
+    if (pathname === '/api/random') {
+      return jsonResponse(200, await repository.randomItem({
+        category: query.category ?? '',
+        district: query.district ?? '',
+        exclude: query.exclude ?? '',
+      }), { headOnly })
+    }
+
+    const itemMatch = pathname.match(/^\/api\/items\/([^/]+)$/)
+    if (itemMatch) {
+      const id = decodePath(itemMatch[1])
+      if (id === null) {
+        return jsonResponse(400, { error: { code: 'bad_request', message: '无效的记录编号' } }, { headOnly })
+      }
+      const viewer = await currentUser(request)
+      const found = await repository.getItem(id, viewer?.id ?? null)
+      if (!found) {
+        return jsonResponse(404, { error: { code: 'not_found', message: '找不到这条记录' } }, { headOnly })
+      }
+      return jsonResponse(200, found, { headOnly })
+    }
+
+    if (pathname === '/api/suggest') {
+      return jsonResponse(200, await repository.suggest(query.q ?? '', query.limit ?? 6), { headOnly })
+    }
+
+    if (pathname === '/api/warnings') {
+      return jsonResponse(200, await repository.listWarnings(query.q ?? ''), { headOnly })
+    }
+
+    if (pathname === '/api/tips') {
+      return jsonResponse(200, await repository.listTips(), { headOnly })
+    }
+
+    if (pathname === '/api/stats') {
+      return jsonResponse(200, await repository.getStats(), { headOnly })
+    }
+
+    return jsonResponse(404, { error: { code: 'not_found', message: '接口不存在' } }, { headOnly })
+  }
+
+  async function handleApiPost(request, url, pathname) {
+    requireCsrf(request, url)
+    const secure = requestIsSecure(request, url)
+
+    if (pathname === '/api/auth/logout') {
+      const token = parseCookies(request)[SESSION_COOKIE] || ''
+      if (token) await community.revokeSession(token)
+      return jsonResponse(200, { ok: true }, {
+        headers: { 'Set-Cookie': buildCookieHeader(SESSION_COOKIE, '', 0, secure) },
+      })
+    }
+
+    const recVoteMatch = pathname.match(/^\/api\/recommendations\/([^/]+)\/vote$/)
+    if (recVoteMatch) {
+      const user = await requireUser(request)
+      const id = decodePath(recVoteMatch[1])
+      if (id === null) throw apiError(400, 'bad_request', '无效的推荐编号')
+      const body = await readJsonBody(request)
+      const result = await community.toggleRecommendationVote({
+        userId: user.id,
+        recommendationId: id,
+        value: body.value,
+      })
+      return jsonResponse(200, result)
+    }
+
+    const reviewWithdrawMatch = pathname.match(/^\/api\/shops\/([^/]+)\/review\/withdraw$/)
+    if (reviewWithdrawMatch) {
+      const user = await requireUser(request)
+      const id = decodePath(reviewWithdrawMatch[1])
+      if (id === null) throw apiError(400, 'bad_request', '无效的店铺编号')
+      const result = await community.withdrawShopReview({ userId: user.id, shopId: id })
+      return jsonResponse(200, result)
+    }
+
+    const shopReviewMatch = pathname.match(/^\/api\/shops\/([^/]+)\/review$/)
+    if (shopReviewMatch) {
+      const user = await requireUser(request)
+      const id = decodePath(shopReviewMatch[1])
+      if (id === null) throw apiError(400, 'bad_request', '无效的店铺编号')
+      const body = await readJsonBody(request)
+      const review = await community.saveShopReview({
+        userId: user.id,
+        shopId: id,
+        content: body.content,
+      })
+      return jsonResponse(200, { review })
+    }
+
+    const reviewVisibilityMatch = pathname.match(/^\/api\/admin\/reviews\/([^/]+)\/visibility$/)
+    if (reviewVisibilityMatch) {
+      const admin = await requireUser(request, ['admin'])
+      const id = decodePath(reviewVisibilityMatch[1])
+      if (id === null) throw apiError(400, 'bad_request', '无效的评价编号')
+      const body = await readJsonBody(request)
+      const review = await community.setReviewVisibility({
+        actorUserId: admin.id,
+        reviewId: id,
+        hidden: body.hidden,
+      })
+      return jsonResponse(200, { review })
+    }
+
+    if (pathname === '/api/auth/wechat/start') {
+      const body = await readJsonBody(request)
+      const channel = String(body.channel ?? '')
+      const mode = body.mode === 'bind' ? 'bind' : 'login'
+      if (body.mode !== undefined && mode !== body.mode) {
+        throw apiError(400, 'invalid_mode', '不支持的登录模式')
+      }
+      if (!wechat.channels()[channel]) {
+        throw apiError(503, 'wechat_not_configured', '这个微信登录通道尚未配置')
+      }
+      let viewer = null
+      let invite = null
+      if (mode === 'bind') {
+        viewer = await requireUser(request)
+        if (body.inviteCode) throw apiError(400, 'invalid_payload', '绑定微信时不要填写邀请码')
+      } else if (body.inviteCode) {
+        invite = await community.resolveInviteCode(body.inviteCode)
+        if (!invite) throw apiError(400, 'invalid_invite', '邀请码无效或已失效')
+      }
+      const state = await community.createOAuthState({
+        channel,
+        mode,
+        userId: viewer?.id ?? null,
+        inviteId: invite?.inviteId ?? null,
+        ttlSeconds: OAUTH_STATE_SECONDS,
+      })
+      const redirectUri = `${resolvePublicOrigin(request, url)}/api/auth/wechat/callback`
+      const authUrl = wechat.authorizationUrl({ channel, state: state.state, redirectUri })
+      return jsonResponse(200, { url: authUrl }, {
+        headers: {
+          'Set-Cookie': buildCookieHeader(OAUTH_STATE_COOKIE, state.state, OAUTH_STATE_SECONDS, secure, '/api/auth/wechat'),
+        },
+      })
+    }
+
+    if (pathname === '/api/auth/login-code') {
+      const user = await requireUser(request)
+      const result = await community.rotateLoginCodeForUser({
+        userId: user.id,
+        generatedByUserId: user.id,
+        label: '备用登录码',
+      })
+      return jsonResponse(200, result)
+    }
+
+    const adminLoginCodeMatch = pathname.match(/^\/api\/admin\/users\/([^/]+)\/login-code$/)
+    if (adminLoginCodeMatch) {
+      const admin = await requireUser(request, ['admin'])
+      const id = decodePath(adminLoginCodeMatch[1])
+      if (id === null) throw apiError(400, 'bad_request', '无效的用户编号')
+      const result = await community.rotateLoginCodeForUser({
+        userId: id,
+        generatedByUserId: admin.id,
+        label: '管理员重置登录码',
+      })
+      return jsonResponse(200, result)
+    }
+
+    const userRoleMatch = pathname.match(/^\/api\/admin\/users\/([^/]+)\/role$/)
+    if (userRoleMatch) {
+      const admin = await requireUser(request, ['admin'])
+      const id = decodePath(userRoleMatch[1])
+      if (id === null) throw apiError(400, 'bad_request', '无效的用户编号')
+      const body = await readJsonBody(request)
+      const user = await community.updateUserRole({ actorUserId: admin.id, userId: id, role: body.role })
+      return jsonResponse(200, { user })
+    }
+
+    if (pathname === '/api/admin/backups') {
+      await requireUser(request, ['admin'])
+      if (!r2 || !backupAdapter) {
+        throw apiError(503, 'r2_not_configured', '当前环境未配置 R2 备份存储')
+      }
+      const backup = await createR2Backup(backupAdapter, r2, { keepDays: backupKeepDays })
+      return jsonResponse(201, { backup })
+    }
+
+    if (pathname === '/api/auth/login') {
+      const body = await readJsonBody(request)
+      const session = await community.loginWithCode(body.code)
+      if (!session) throw apiError(401, 'invalid_invite', '邀请码无效或已失效')
+      return jsonResponse(200, { user: session.user }, {
+        headers: { 'Set-Cookie': buildCookieHeader(SESSION_COOKIE, session.token, SESSION_MAX_AGE_SECONDS, secure) },
+      })
+    }
+
+    if (pathname === '/api/admin/users') {
+      const admin = await requireUser(request, ['admin'])
+      const body = await readJsonBody(request)
+      const created = await community.createUserWithCode({
+        displayName: body.displayName,
+        role: body.role || 'member',
+        label: body.label ?? '',
+        expiresAt: body.expiresAt || null,
+        createdByUserId: admin.id,
+      })
+      return jsonResponse(201, created)
+    }
+
+    if (pathname === '/api/submissions') {
+      const user = await requireUser(request)
+      const body = await readJsonBody(request)
+      const submission = await community.createSubmission({
+        submitterUserId: user.id,
+        kind: body.kind,
+        payload: body.payload,
+      })
+      return jsonResponse(201, { submission })
+    }
+
+    const reviewMatch = pathname.match(/^\/api\/submissions\/([^/]+)\/review$/)
+    if (reviewMatch) {
+      const reviewer = await requireUser(request, ['reviewer', 'admin'])
+      const id = decodePath(reviewMatch[1])
+      if (id === null) throw apiError(400, 'bad_request', '无效的投稿编号')
+      const body = await readJsonBody(request)
+      const result = await community.reviewSubmission({
+        submissionId: id,
+        reviewerUserId: reviewer.id,
+        decision: body.decision,
+        note: body.note ?? '',
+      })
+      return jsonResponse(200, result)
+    }
+
+    throw apiError(404, 'not_found', '接口不存在')
+  }
+
+  async function handleMapRedirect(url, pathname, headOnly, ctx) {
+    const mapMatch = pathname.match(/^\/go\/map\/([^/]+)$/)
+    if (!mapMatch) return null
+    const id = decodePath(mapMatch[1])
+    if (id === null) return textResponse(400, 'Bad request', { headOnly })
+
+    const found = await repository.getItem(id)
+    if (!found) return textResponse(404, 'Not found', { headOnly })
+
+    let target = buildMapLink(found.item)
+    if (!hasExplicitMapLink(found.item) && !headOnly) {
+      try {
+        const waitUntil = typeof ctx?.waitUntil === 'function' ? ctx.waitUntil.bind(ctx) : undefined
+        const place = await mapResolver(found.item, { waitUntil })
+        if (place) target = buildCenteredMapLink(found.item, place)
+      } catch (error) {
+        console.error('[szms] map resolve failed:', error?.message ?? error)
+      }
+    }
+    return redirectResponse(sanitizeRedirectUrl(target, found.item))
+  }
+
+  async function handleRequest(request, ctx = null) {
+    let url
+    try {
+      url = new URL(request.url)
+    } catch {
+      return textResponse(400, 'Bad request', { headOnly: request.method === 'HEAD' })
+    }
+
+    const pathname = url.pathname
+    const isApi = pathname === '/api' || pathname.startsWith('/api/')
+    const isMap = /^\/go\/map\/[^/]+$/.test(pathname)
+    const method = (request.method ?? 'GET').toUpperCase()
+    const headOnly = method === 'HEAD'
+
+    if (!isApi && !isMap) {
+      if (method !== 'GET' && method !== 'HEAD') {
+        return jsonResponse(405, {
+          error: { code: 'method_not_allowed', message: '只支持 GET / HEAD' },
+        }, { headers: { Allow: 'GET, HEAD' } })
+      }
+      return null
+    }
+
+    const allowed = method === 'GET' || method === 'HEAD' || (isApi && method === 'POST')
+    if (!allowed) {
+      const allow = isApi ? 'GET, HEAD, POST' : 'GET, HEAD'
+      return jsonResponse(405, {
+        error: { code: 'method_not_allowed', message: isApi ? '只支持 GET / HEAD / POST' : '只支持 GET / HEAD' },
+      }, { headers: { Allow: allow } })
+    }
+
+    try {
+      if (isApi) {
+        if (method === 'POST') {
+          return await handleApiPost(request, url, pathname)
+        }
+        return await handleApiGetOrHead(request, url, pathname, headOnly)
+      }
+      return await handleMapRedirect(url, pathname, headOnly, ctx)
+    } catch (error) {
+      const known = Number.isInteger(error?.status)
+        && ((error.status >= 400 && error.status < 500) || (error.expose === true && error.status >= 500 && error.status < 600))
+      if (known) {
+        const errorBody = {
+          code: error.code || 'request_error',
+          message: error.message || '请求失败',
+        }
+        if (error.details) errorBody.details = error.details
+        return jsonResponse(error.status, { error: errorBody }, {
+          headOnly,
+          headers: error.headers ?? null,
+        })
+      }
+      console.error('[szms] request failed:', error)
+      if (isApi) {
+        return jsonResponse(500, {
+          error: { code: 'internal_error', message: '服务器内部错误' },
+        }, { headOnly })
+      }
+      return textResponse(500, 'Internal server error', { headOnly })
+    }
+  }
+
+  return {
+    fetch: handleRequest,
+  }
+}

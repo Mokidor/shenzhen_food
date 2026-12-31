@@ -1,0 +1,5 @@
+# Exclude non-runtime files from Cloudflare Workers Static Assets uploads.
+test/
+README.md
+src/404.html
+assets/404.html
