@@ -131,18 +131,11 @@ function cmpNullableSourceRowAsc(a, b) {
   return cmpText(a.id, b.id)
 }
 
-function snippetFromParsed(recFull) {
-  if (!recFull) return ''
-  for (const list of [recFull.notes, recFull.extraNotes, recFull.goodNotes, recFull.badNotes]) {
-    for (let i = 0; i < list.length; i += 1) {
-      const text = list[i]
-      if (typeof text === 'string' && text.trim()) {
-        const flat = text.replace(/\s+/g, ' ').trim()
-        return flat.length > 150 ? `${flat.slice(0, 150)}…` : flat
-      }
-    }
-  }
-  return ''
+function pushMapList(map, key, value) {
+  let list = map.get(key)
+  if (!list) { list = []; map.set(key, list) }
+  list.push(value)
+  return list
 }
 
 function ensureRecFulls(entry) {
@@ -539,9 +532,7 @@ export async function loadCatalogSnapshot(adapter) {
   for (let i = 0; i < recsRes.results.length; i += 1) {
     const rec = recsRes.results[i]
     recIdToShopId.set(rec.id, rec.shop_id)
-    let list = recsByShop.get(rec.shop_id)
-    if (!list) { list = []; recsByShop.set(rec.shop_id, list) }
-    list.push(rec)
+    pushMapList(recsByShop, rec.shop_id, rec)
   }
 
   const warningRows = reportsRes.results
@@ -550,15 +541,9 @@ export async function loadCatalogSnapshot(adapter) {
   for (let i = 0; i < warningRows.length; i += 1) {
     const rep = warningRows[i]
     warningGroupKeys.add(
-      rep.target_kind === 'shop'
-        ? `shop:${rep.shop_id}`
-        : `${rep.target_kind}:${rep.target_normalized}`,
+      rep.target_kind === 'shop' ? `shop:${rep.shop_id}` : `${rep.target_kind}:${rep.target_normalized}`,
     )
-    if (rep.shop_id) {
-      let list = reportsByShop.get(rep.shop_id)
-      if (!list) { list = []; reportsByShop.set(rep.shop_id, list) }
-      list.push(rep)
-    }
+    if (rep.shop_id) pushMapList(reportsByShop, rep.shop_id, rep)
   }
   for (const list of reportsByShop.values()) {
     if (list.length > 1) list.sort(cmpNullableSourceRowAsc)
@@ -568,25 +553,21 @@ export async function loadCatalogSnapshot(adapter) {
   const reviewsByShop = new Map()
   for (let i = 0; i < reviewsRes.results.length; i += 1) {
     const row = reviewsRes.results[i]
-    let list = reviewsByShop.get(row.shop_id)
-    if (!list) { list = []; reviewsByShop.set(row.shop_id, list) }
-    if (list.length < 100) {
-      list.push({
-        id: row.id,
-        content: row.content,
-        userName: row.user_name,
-        createdAt: row.created_at,
-        updatedAt: row.updated_at,
-      })
-    }
+    const list = reviewsByShop.get(row.shop_id)
+    if (list && list.length >= 100) continue
+    pushMapList(reviewsByShop, row.shop_id, {
+      id: row.id,
+      content: row.content,
+      userName: row.user_name,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    })
   }
 
   const sourceReviewsByShop = new Map()
   for (let i = 0; i < sourceReviewsRes.results.length; i += 1) {
     const row = sourceReviewsRes.results[i]
-    let list = sourceReviewsByShop.get(row.shop_id)
-    if (!list) { list = []; sourceReviewsByShop.set(row.shop_id, list) }
-    list.push({
+    pushMapList(sourceReviewsByShop, row.shop_id, {
       id: row.id,
       content: row.content,
       recommendationId: row.recommendation_id,
@@ -764,21 +745,12 @@ export async function loadCatalogSnapshot(adapter) {
 
     if (shop.category) {
       categoryCounts.set(shop.category, (categoryCounts.get(shop.category) ?? 0) + 1)
-      let cList = byCategory.get(shop.category)
-      if (!cList) { cList = []; byCategory.set(shop.category, cList) }
-      cList.push(entry)
+      pushMapList(byCategory, shop.category, entry)
     }
     if (district) {
       districtCounts.set(district, (districtCounts.get(district) ?? 0) + 1)
-      let dList = byDistrict.get(district)
-      if (!dList) { dList = []; byDistrict.set(district, dList) }
-      dList.push(entry)
-      if (shop.category) {
-        const key = `${shop.category}\0${district}`
-        let cdList = byCategoryDistrict.get(key)
-        if (!cdList) { cdList = []; byCategoryDistrict.set(key, cdList) }
-        cdList.push(entry)
-      }
+      pushMapList(byDistrict, district, entry)
+      if (shop.category) pushMapList(byCategoryDistrict, `${shop.category}\0${district}`, entry)
     }
   }
 

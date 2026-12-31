@@ -372,7 +372,7 @@ test('export-d1.mjs produces D1-safe sync SQL with BRAND_ALIASES stubs, hidden s
   }
 })
 
-test('d1-create-user.mjs emits hash-only SQL compatible with community.mjs loginWithCode', () => {
+test('d1-create-user.mjs emits hash-only SQL compatible with community.mjs loginWithCode', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'szms-d1-user-'))
   const dbPath = join(dir, 'd1-user.sqlite')
   try {
@@ -394,7 +394,7 @@ test('d1-create-user.mjs emits hash-only SQL compatible with community.mjs login
 
     const store = createCommunityStore(dbPath)
     try {
-      const login = store.loginWithCode(created.inviteCode)
+      const login = await store.loginWithCode(created.inviteCode)
       assert.ok(login)
       assert.equal(login.user.id, created.user.id)
       assert.equal(login.user.displayName, '云端管理员')
@@ -417,16 +417,16 @@ test('backup-format.mjs and d1-backup.mjs round-trip all 25 tables including mer
     const store = createCommunityStore(srcDbPath)
     let admin
     try {
-      admin = store.createUserWithCode({ displayName: '备份管理员', role: 'admin', label: '主管理员' })
-      store.loginWithCode(admin.inviteCode)
-      store.loginWithWechat({
+      admin = await store.createUserWithCode({ displayName: '备份管理员', role: 'admin', label: '主管理员' })
+      await store.loginWithCode(admin.inviteCode)
+      await store.loginWithWechat({
         channel: 'service_account',
         appId: 'wx-backup',
         openid: 'open-backup',
         unionid: 'union-backup',
         nickname: '微信备份测试',
       })
-      store.createOAuthState({ channel: 'service_account', mode: 'login' })
+      await store.createOAuthState({ channel: 'service_account', mode: 'login' })
     } finally {
       store.close()
     }
@@ -496,7 +496,7 @@ test('backup-format.mjs and d1-backup.mjs round-trip all 25 tables including mer
   }
 })
 
-test('d1-upgrade-sql.mjs upgrades pre-d038e1e pilot DB (preserving admin account & votes) and upstream-d038e1e DB cleanly', () => {
+test('d1-upgrade-sql.mjs upgrades pre-d038e1e pilot DB (preserving admin account & votes) and upstream-d038e1e DB cleanly', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'szms-d1-upgrade-'))
   const pilotPath = join(dir, 'pilot-old.sqlite')
   const upstreamPath = join(dir, 'upstream.sqlite')
@@ -545,7 +545,7 @@ test('d1-upgrade-sql.mjs upgrades pre-d038e1e pilot DB (preserving admin account
 
     const store = createCommunityStore(pilotPath)
     try {
-      const login = store.loginWithCode('pilot-test-secret-code')
+      const login = await store.loginWithCode('pilot-test-secret-code')
       assert.ok(login)
       assert.equal(login.user.displayName, 'admin')
       assert.equal(login.user.role, 'admin')

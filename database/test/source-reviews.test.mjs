@@ -17,22 +17,22 @@ const fixturePath = fileURLToPath(new URL('./fixtures/minimal-sheet.json', impor
 const sourcePath = fileURLToPath(new URL('../source/sheet-data.json', import.meta.url))
 const hasLiveSnapshot = existsSync(sourcePath)
 
-function withDb(activeSource, run) {
+async function withDb(activeSource, run) {
   const dir = mkdtempSync(join(tmpdir(), 'szms-source-reviews-'))
   const dbPath = join(dir, 'test.sqlite')
   try {
     buildV2Database({ sourcePath: activeSource, dbPath })
-    run(dbPath)
+    await run(dbPath)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 }
 
-test('fixture: extracts approved named follow-ups, supports alias, preserves across source sync, and migrates idempotently', () => {
-  withDb(fixturePath, (dbPath) => {
+test('fixture: extracts approved named follow-ups, supports alias, preserves across source sync, and migrates idempotently', async () => {
+  await withDb(fixturePath, async (dbPath) => {
     const store = createCommunityStore(dbPath)
     try {
-      store.createUserWithCode({ displayName: '正式追评账号', role: 'member' })
+      await store.createUserWithCode({ displayName: '正式追评账号', role: 'member' })
     } finally {
       store.close()
     }
@@ -81,12 +81,12 @@ test('fixture: extracts approved named follow-ups, supports alias, preserves acr
 
 test('live snapshot: named follow-ups move to source_reviews while recommendation text stays', {
   skip: !hasLiveSnapshot && '缺少本地 database/source/sheet-data.json（见 pnpm fetch:sheet）',
-}, () => {
+}, async () => {
   const names = ['yui', 'yuxiao', '星野', '火鸡味锅巴', '熬夜冠军', '苏幕遮', '外卖的话，订单一定一定备注']
-  withDb(sourcePath, (dbPath) => {
+  await withDb(sourcePath, async (dbPath) => {
     const store = createCommunityStore(dbPath)
     try {
-      store.createUserWithCode({ displayName: 'yui', role: 'reviewer' })
+      await store.createUserWithCode({ displayName: 'yui', role: 'reviewer' })
     } finally {
       store.close()
     }
@@ -141,7 +141,7 @@ test('live snapshot: named follow-ups move to source_reviews while recommendatio
 
     const repo = createRepository(dbPath)
     try {
-      const detail = repo.getItem('sheet-shop-99a2e8cd0763fbd1')
+      const detail = await repo.getItem('sheet-shop-99a2e8cd0763fbd1')
       assert.deepEqual(detail.sourceReviews.map((review) => review.userName).sort(), ['yuxiao', '星野', '火鸡味锅巴'].sort())
       const star = detail.sourceReviews.find((review) => review.userName === '星野')
       assert.match(star.content, /无敌下饭的湘菜/)
@@ -155,11 +155,11 @@ test('live snapshot: named follow-ups move to source_reviews while recommendatio
 
 test('live snapshot: a source nickname can alias an existing account', {
   skip: !hasLiveSnapshot && '缺少本地 database/source/sheet-data.json（见 pnpm fetch:sheet）',
-}, () => {
-  withDb(sourcePath, (dbPath) => {
+}, async () => {
+  await withDb(sourcePath, async (dbPath) => {
     const store = createCommunityStore(dbPath)
     try {
-      store.createUserWithCode({ displayName: '牛蛙', role: 'admin' })
+      await store.createUserWithCode({ displayName: '牛蛙', role: 'admin' })
     } finally {
       store.close()
     }
@@ -200,8 +200,8 @@ test('live snapshot: a source nickname can alias an existing account', {
 
 test('live snapshot: source sync re-extracts follow-ups and preserves approved mappings', {
   skip: !hasLiveSnapshot && '缺少本地 database/source/sheet-data.json（见 pnpm fetch:sheet）',
-}, () => {
-  withDb(sourcePath, (dbPath) => {
+}, async () => {
+  await withDb(sourcePath, async (dbPath) => {
     const first = approveSourceCommenters({ dbPath, names: ['yuxiao', '星野', '火鸡味锅巴'], backup: false })
     importSourceDatabase({ sourcePath, dbPath, backup: false })
 
