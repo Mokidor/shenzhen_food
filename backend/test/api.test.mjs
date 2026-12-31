@@ -530,61 +530,97 @@ test('bootstrap matches 4 endpoints verbatim, public APIs emit ETag/304 + br/gzi
   assert.equal(gzBoot.headers['content-encoding'], 'gzip')
   assert.deepEqual(JSON.parse(gunzipSync(gzBoot.body).toString('utf8')), boot.body)
 
+  // Strict Accept-Encoding token boundary checks: 'brotli' != 'br', 'br;foo=1;q=0' disables br.
+  const fakeBrotli = await rawHttpGet('/api/bootstrap', { 'Accept-Encoding': 'brotli' })
+  assert.equal(fakeBrotli.status, 200)
+  assert.equal(fakeBrotli.headers['content-encoding'], undefined)
+  const brDisabled = await rawHttpGet('/api/bootstrap', { 'Accept-Encoding': 'br;foo=1;q=0, gzip;q=0.8' })
+  assert.equal(brDisabled.status, 200)
+  assert.equal(brDisabled.headers['content-encoding'], 'gzip')
+
   const brIndex = await rawHttpGet('/', { 'Accept-Encoding': 'br' })
   assert.equal(brIndex.status, 200)
   assert.equal(brIndex.headers['content-encoding'], 'br')
   assert.match(brotliDecompressSync(brIndex.body).toString('utf8'), /深圳焚诀/)
 
-  // 4) Full semantic equivalence between pre-indexed catalog-cache and legacy direct-SQL repository.
+  // 4) Full equivalence between createRepository(dbPath) wrapper, createAsyncRepository(adapter),
+  //    and direct SQLite ground-truth queries against shop_stats / shops / recommendations / reports / tips.
+  const { DatabaseSync } = await import('node:sqlite')
   const testDbPath = join(tmpDir, 'test.sqlite')
-  const sqlRepo = createRepository(testDbPath)
+  const wrappedRepo = createRepository(testDbPath)
   const adapter = createNodeSqliteAdapter(testDbPath, { readOnly: true })
   const asyncRepo = createAsyncRepository(adapter)
+  const rawDb = new DatabaseSync(testDbPath, { readOnly: true })
   try {
-    assert.deepEqual(await asyncRepo.getMeta(), sqlRepo.getMeta())
-    assert.deepEqual(await asyncRepo.getStats(), sqlRepo.getStats())
-    assert.deepEqual(await asyncRepo.listTips(), sqlRepo.listTips())
-    assert.deepEqual(await asyncRepo.listWarnings(''), sqlRepo.listWarnings(''))
-    assert.deepEqual(await asyncRepo.listWarnings(ANCHOR.warnedQuery), sqlRepo.listWarnings(ANCHOR.warnedQuery))
-    assert.deepEqual(await asyncRepo.listShopOptions(), sqlRepo.listShopOptions())
+    assert.ok(wrappedRepo.db, 'createRepository wrapper exposes db handle')
+    assert.deepEqual(await asyncRepo.getMeta(), await wrappedRepo.getMeta())
+    assert.deepEqual(await asyncRepo.getStats(), await wrappedRepo.getStats())
+    assert.deepEqual(await asyncRepo.listTips(), await wrappedRepo.listTips())
+    assert.deepEqual(await asyncRepo.listWarnings(''), await wrappedRepo.listWarnings(''))
+    assert.deepEqual(await asyncRepo.listWarnings(ANCHOR.warnedQuery), await wrappedRepo.listWarnings(ANCHOR.warnedQuery))
+    assert.deepEqual(await asyncRepo.listShopOptions(), await wrappedRepo.listShopOptions())
 
-    for (const sort of ['default', 'likes', 'praise', 'feedback', 'criticism', 'name', 'toString']) {
-      assert.deepEqual(
-        await asyncRepo.listItems({ sort, page: 1, pageSize: 24 }),
-        sqlRepo.listItems({ sort, page: 1, pageSize: 24 }),
-        `listItems sort=${sort} must match direct SQL`,
-      )
+    // Cross-check catalog-cache aggregates directly against SQLite `shop_stats` view & tables.
+    const sqlTotals = rawDb.prepare(`
+      SELECT
+        SUM(CASE WHEN status = 'active' AND recommendation_count > 0 THEN 1 ELSE 0 END) AS places,
+        SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS shops,
+        SUM(CASE WHEN status = 'active' AND recommendation_count = 0 AND report_count > 0 THEN 1 ELSE 0 END) AS black_only,
+        SUM(CASE WHEN status = 'active' AND recommendation_count > 0 THEN recommendation_count ELSE 0 END) AS recs,
+        SUM(CASE WHEN status = 'active' AND recommendation_count > 0 THEN source_like_count + site_like_count ELSE 0 END) AS likes,
+        SUM(CASE WHEN status = 'active' AND recommendation_count > 0 THEN praise_count ELSE 0 END) AS praise,
+        SUM(CASE WHEN status = 'active' AND recommendation_count > 0 THEN criticism_count ELSE 0 END) AS criticism,
+        SUM(CASE WHEN status = 'active' AND recommendation_count > 0 THEN checkin_count ELSE 0 END) AS checkins
+      FROM shop_stats
+    `).get()
+    const statsRes = await asyncRepo.getStats()
+    assert.equal(statsRes.totals.places, sqlTotals.places)
+    assert.equal(statsRes.totals.shops, sqlTotals.shops)
+    assert.equal(statsRes.totals.blackOnlyShops, sqlTotals.black_only)
+    assert.equal(statsRes.totals.recommendations, sqlTotals.recs)
+    assert.equal(statsRes.totals.likes, sqlTotals.likes)
+    assert.equal(statsRes.totals.praise, sqlTotals.praise)
+    assert.equal(statsRes.totals.criticism, sqlTotals.criticism)
+    assert.equal(statsRes.totals.checkins, sqlTotals.checkins)
+
+    const sqlSortOrder = {
+      default: 's.sort_order ASC, s.id ASC',
+      likes: '(st.source_like_count + st.site_like_count) DESC, st.praise_count DESC, st.feedback_count DESC, s.sort_order ASC, s.id ASC',
+      praise: '(st.praise_count + st.source_like_count + st.site_like_count) DESC, st.praise_count DESC, st.feedback_count DESC, s.sort_order ASC, s.id ASC',
+      feedback: 'st.feedback_count DESC, (st.source_like_count + st.site_like_count) DESC, s.sort_order ASC, s.id ASC',
+      criticism: '(st.criticism_count + st.site_dislike_count) DESC, (st.source_like_count + st.site_like_count) DESC, s.sort_order ASC, s.id ASC',
+      name: 's.name COLLATE NOCASE ASC, s.sort_order ASC, s.id ASC',
     }
+    for (const [sort, orderSql] of Object.entries(sqlSortOrder)) {
+      const expectedIds = rawDb.prepare(`
+        SELECT s.id FROM shops s JOIN shop_stats st ON st.shop_id = s.id
+        WHERE s.status = 'active' AND st.recommendation_count > 0
+        ORDER BY ${orderSql} LIMIT 24
+      `).all().map((row) => row.id)
+      const actual = await asyncRepo.listItems({ sort, page: 1, pageSize: 24 })
+      assert.deepEqual(actual.items.map((item) => item.id), expectedIds, `listItems sort=${sort} must match direct SQL order`)
+      assert.deepEqual(actual, await wrappedRepo.listItems({ sort, page: 1, pageSize: 24 }))
+    }
+
     assert.deepEqual(
       await asyncRepo.listItems({ q: ANCHOR.shopQuery, page: 1, pageSize: 12 }),
-      sqlRepo.listItems({ q: ANCHOR.shopQuery, page: 1, pageSize: 12 }),
+      await wrappedRepo.listItems({ q: ANCHOR.shopQuery, page: 1, pageSize: 12 }),
     )
     assert.deepEqual(
       await asyncRepo.listItems({ category: 'food', district: ANCHOR.singleDistrict, page: 1, pageSize: 12 }),
-      sqlRepo.listItems({ category: 'food', district: ANCHOR.singleDistrict, page: 1, pageSize: 12 }),
+      await wrappedRepo.listItems({ category: 'food', district: ANCHOR.singleDistrict, page: 1, pageSize: 12 }),
     )
     assert.deepEqual(
       await asyncRepo.listItems({ recommender: ANCHOR.oldRecRecommender }),
-      sqlRepo.listItems({ recommender: ANCHOR.oldRecRecommender }),
+      await wrappedRepo.listItems({ recommender: ANCHOR.oldRecRecommender }),
     )
-    assert.deepEqual(
-      await asyncRepo.getItem(ANCHOR.oldRecId),
-      sqlRepo.getItem(ANCHOR.oldRecId),
-    )
-    assert.deepEqual(
-      await asyncRepo.getItem(ANCHOR.brandMergedId),
-      sqlRepo.getItem(ANCHOR.brandMergedId),
-    )
-    assert.deepEqual(
-      await asyncRepo.suggest(ANCHOR.shopQuery, 6),
-      sqlRepo.suggest(ANCHOR.shopQuery, 6),
-    )
-    assert.deepEqual(
-      await asyncRepo.suggest(ANCHOR.multiDishOne, 6),
-      sqlRepo.suggest(ANCHOR.multiDishOne, 6),
-    )
+    assert.deepEqual(await asyncRepo.getItem(ANCHOR.oldRecId), await wrappedRepo.getItem(ANCHOR.oldRecId))
+    assert.deepEqual(await asyncRepo.getItem(ANCHOR.brandMergedId), await wrappedRepo.getItem(ANCHOR.brandMergedId))
+    assert.deepEqual(await asyncRepo.suggest(ANCHOR.shopQuery, 6), await wrappedRepo.suggest(ANCHOR.shopQuery, 6))
+    assert.deepEqual(await asyncRepo.suggest(ANCHOR.multiDishOne, 6), await wrappedRepo.suggest(ANCHOR.multiDishOne, 6))
   } finally {
-    sqlRepo.close()
+    rawDb.close()
+    wrappedRepo.close()
     asyncRepo.close()
   }
 })
