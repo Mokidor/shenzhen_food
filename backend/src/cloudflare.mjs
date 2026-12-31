@@ -5,6 +5,7 @@
  * without requiring nodejs_compat.
  */
 import { DEFAULT_DOC_ID } from '../../database/lib/sheet-fetch-web.mjs'
+import { createCatalogStore, invalidateCatalogStore, matchesIfNoneMatch } from './catalog-cache.mjs'
 import { randomBase64Url } from './crypto.mjs'
 import { createD1Adapter } from './db-adapter.mjs'
 import { createAsyncRepository } from './repository-core.mjs'
@@ -16,6 +17,7 @@ import { createR2Backup } from './r2-backup.mjs'
 import { syncSheetToDatabase } from './sheet-sync.mjs'
 import {
   CSP,
+  DEFAULT_CF_PUBLIC_CACHE_CONTROL,
   DEFAULT_GUEST_MINT_LIMIT,
   DEFAULT_GUEST_MINT_WINDOW_MS,
   DEFAULT_GUEST_WRITE_LIMIT,
@@ -23,17 +25,71 @@ import {
   SECURITY_HEADERS,
   createFetchHandler,
   hasFileExtension,
+  hasViewerCookieHeader,
   isBlockedStaticPath,
 } from './app.mjs'
+
+const PUBLIC_CACHEABLE_API_PATHS = new Set([
+  '/api/bootstrap',
+  '/api/meta',
+  '/api/stats',
+  '/api/tips',
+  '/api/warnings',
+  '/api/items',
+  '/api/suggest',
+  '/api/shop-options',
+])
+
+function isPublicCacheableApiPath(pathname) {
+  if (PUBLIC_CACHEABLE_API_PATHS.has(pathname)) return true
+  if (pathname.startsWith('/api/items/')) {
+    const rest = pathname.slice('/api/items/'.length)
+    return rest.length > 0 && !rest.includes('/')
+  }
+  return false
+}
 
 // Plain-data isolate-level caches (never store in-flight Promises / I/O handles across requests).
 const WORKER_MAP_MEMORY_CACHE = new Map()
 const WORKER_RATE_LIMITER = createRateLimiter()
+const WORKER_CATALOG_STORES = new WeakMap()
+const WORKER_EDGE_CACHE_KEYS = new WeakMap()
 // Lazily initialized inside request handler (never at module top-level, complying with Workers V8 startup rules).
 let workerEphemeralGuestSecret = null
 let workerWarnedMissingGuestSecret = false
 const BACKUP_CRON = '0 3 * * *'
 const AUTO_SYNC_CRON = '0 */6 * * *'
+
+function getIsolateCatalogStore(key) {
+  if (!key || (typeof key !== 'object' && typeof key !== 'function')) {
+    return createCatalogStore()
+  }
+  let store = WORKER_CATALOG_STORES.get(key)
+  if (!store) {
+    store = createCatalogStore()
+    WORKER_CATALOG_STORES.set(key, store)
+  }
+  return store
+}
+
+function getEdgeCacheKeySet(cache) {
+  if (!cache || (typeof cache !== 'object' && typeof cache !== 'function')) return new Set()
+  let set = WORKER_EDGE_CACHE_KEYS.get(cache)
+  if (!set) {
+    set = new Set()
+    WORKER_EDGE_CACHE_KEYS.set(cache, set)
+  }
+  return set
+}
+
+function resolveDefaultEdgeCache(overrides) {
+  if (overrides?.edgeCache !== undefined) return overrides.edgeCache
+  try {
+    return globalThis.caches?.default ?? null
+  } catch {
+    return null
+  }
+}
 
 function resolveWorkerGuestSecret(env, overrides) {
   const explicit = overrides.guestSecret ?? env?.SZMS_GUEST_SECRET ?? ''
@@ -72,7 +128,10 @@ function withSecurityHeaders(response) {
 
 function buildAppFromEnv(env, overrides = {}) {
   const adapter = overrides.adapter ?? createD1Adapter(env?.DB)
-  const repository = createAsyncRepository(adapter)
+  const catalogStore = overrides.catalogStore ?? getIsolateCatalogStore(env?.DB ?? overrides.adapter)
+  const edgeCache = resolveDefaultEdgeCache(overrides)
+  const edgeCacheKeys = getEdgeCacheKeySet(edgeCache)
+  const repository = createAsyncRepository(adapter, { catalogStore })
   const community = createAsyncCommunityStore(adapter)
   const r2 = env?.R2 ?? null
   const backupKeepDays = parsePositiveInt(env?.SZMS_BACKUP_KEEP_DAYS, 30)
@@ -132,6 +191,9 @@ function buildAppFromEnv(env, overrides = {}) {
     trustForwardedFor: true,
     turnstileSecretKey: overrides.turnstileSecretKey ?? env?.SZMS_TURNSTILE_SECRET_KEY ?? '',
     turnstileFetchImpl: overrides.turnstileFetchImpl ?? overrides.fetchImpl ?? globalThis.fetch,
+    edgeCache,
+    edgeCacheKeys,
+    publicCacheControl: overrides.publicCacheControl ?? DEFAULT_CF_PUBLIC_CACHE_CONTROL,
   })
 
   return { app, adapter, r2, backupKeepDays, syncConfig }
@@ -172,6 +234,40 @@ export async function handleCloudflareRequest(request, env, ctx = null, override
         },
       )
     }
+
+    const method = (request.method ?? 'GET').toUpperCase()
+    if (
+      isApi
+      && (method === 'GET' || method === 'HEAD')
+      && isPublicCacheableApiPath(pathname)
+      && !hasViewerCookieHeader(request.headers.get('cookie'))
+    ) {
+      const edgeCache = resolveDefaultEdgeCache(overrides)
+      if (edgeCache && typeof edgeCache.match === 'function') {
+        try {
+          const cached = await edgeCache.match(new Request(url.href, { method: 'GET' }))
+          if (cached) {
+            const cachedEtag = cached.headers.get('etag')
+            if (matchesIfNoneMatch(request.headers.get('if-none-match'), cachedEtag)) {
+              if (cached.body) {
+                try { await cached.body.cancel() } catch { /* ignore */ }
+              }
+              return new Response(null, { status: 304, headers: new Headers(cached.headers) })
+            }
+            if (method === 'HEAD') {
+              if (cached.body) {
+                try { await cached.body.cancel() } catch { /* ignore */ }
+              }
+              return new Response(null, { status: cached.status, headers: new Headers(cached.headers) })
+            }
+            return cached
+          }
+        } catch {
+          // Fall through to origin handler on cache error.
+        }
+      }
+    }
+
     const { app } = buildAppFromEnv(env, overrides)
     return app.fetch(request, ctx)
   }
@@ -275,6 +371,21 @@ export async function handleCloudflareScheduled(controller, env, ctx = null, ove
         lockKey: overrides.syncLockKey ?? 'cloudflare-d1',
         ...(overrides.syncMaxStatements !== undefined ? { maxStatements: overrides.syncMaxStatements } : {}),
       })
+      if (result?.changed) {
+        const key = env?.DB ?? overrides.adapter
+        if (key && WORKER_CATALOG_STORES.has(key)) {
+          invalidateCatalogStore(WORKER_CATALOG_STORES.get(key))
+        }
+        const edgeCache = resolveDefaultEdgeCache(overrides)
+        if (edgeCache && typeof edgeCache.delete === 'function') {
+          const tracked = getEdgeCacheKeySet(edgeCache)
+          const urls = [...tracked]
+          tracked.clear()
+          await Promise.allSettled(
+            urls.map((targetUrl) => Promise.resolve(edgeCache.delete(new Request(targetUrl, { method: 'GET' }))).catch(() => false)),
+          )
+        }
+      }
       console.log(
         `[szms] scheduled sync (${result.docId}): status=${result.status}, `
         + `shops=+${result.summary.shops.inserted}/~${result.summary.shops.updated}/-${result.summary.shops.hidden}, `

@@ -11,8 +11,10 @@ import { readFile, stat } from 'node:fs/promises'
 import { dirname, extname, relative, resolve, sep } from 'node:path'
 import { Readable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
+import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib'
 
 import { DEFAULT_DOC_ID } from '../../database/lib/sheet-fetch-web.mjs'
+import { matchesIfNoneMatch } from './catalog-cache.mjs'
 import { createNodeSqliteAdapter } from './node-sqlite-adapter.mjs'
 import { createAsyncRepository } from './repository-core.mjs'
 import { createAsyncCommunityStore } from './community-core.mjs'
@@ -26,8 +28,10 @@ import {
   DEFAULT_GUEST_MINT_WINDOW_MS,
   DEFAULT_GUEST_WRITE_LIMIT,
   DEFAULT_GUEST_WRITE_WINDOW_MS,
+  DEFAULT_NODE_PUBLIC_CACHE_CONTROL,
   SECURITY_HEADERS,
   createFetchHandler,
+  hasViewerCookieHeader,
   isBlockedStaticPath,
 } from './app.mjs'
 import { backupDatabase } from '../../database/scripts/backup-db.mjs'
@@ -177,7 +181,65 @@ function toWebRequest(req, url) {
   return new Request(url.href, init)
 }
 
-async function writeWebResponse(res, response, headOnly = false) {
+const COMPRESSIBLE_CONTENT_TYPE = /^(?:text\/|application\/json\b|image\/svg\+xml\b)/i
+const STATIC_COMPRESS_MIN_BYTES = 512
+const DYNAMIC_COMPRESS_MIN_BYTES = 1024
+const MAX_STATIC_CACHE_ENTRIES = 256
+const MAX_API_COMPRESSION_CACHE = 256
+
+function negotiateEncoding(acceptEncodingHeader) {
+  if (!acceptEncodingHeader || typeof acceptEncodingHeader !== 'string') return 'identity'
+  let brQ = 0
+  let gzipQ = 0
+  for (const part of acceptEncodingHeader.split(',')) {
+    const [rawName, ...params] = part.trim().toLowerCase().split(';')
+    const name = rawName.trim()
+    if (name !== 'br' && name !== 'gzip') continue
+    let q = 1
+    for (const p of params) {
+      const m = p.trim().match(/^q=([0-9.]+)$/)
+      if (m) q = Number.parseFloat(m[1])
+    }
+    if (!Number.isFinite(q) || q <= 0) continue
+    if (name === 'br' && q > brQ) brQ = q
+    if (name === 'gzip' && q > gzipQ) gzipQ = q
+  }
+  if (brQ > 0 && brQ >= gzipQ) return 'br'
+  if (gzipQ > 0) return 'gzip'
+  return 'identity'
+}
+
+function buildCompressedVariants(raw, { minBytes = STATIC_COMPRESS_MIN_BYTES, brQuality = 5, gzipLevel = 6 } = {}) {
+  if (raw.byteLength < minBytes) {
+    return { raw, br: null, gzip: null }
+  }
+  let br = null
+  let gzip = null
+  try {
+    const compressed = brotliCompressSync(raw, {
+      params: { [zlibConstants.BROTLI_PARAM_QUALITY]: brQuality },
+    })
+    if (compressed.byteLength < raw.byteLength) br = compressed
+  } catch {
+    // Ignore brotli failure and fall back.
+  }
+  try {
+    const compressed = gzipSync(raw, { level: gzipLevel })
+    if (compressed.byteLength < raw.byteLength) gzip = compressed
+  } catch {
+    // Ignore gzip failure and fall back.
+  }
+  return { raw, br, gzip }
+}
+
+function appendVary(existing, token) {
+  if (!existing) return token
+  const parts = String(existing).split(',').map((s) => s.trim().toLowerCase())
+  if (parts.includes(token.toLowerCase())) return existing
+  return `${existing}, ${token}`
+}
+
+async function writeWebResponse(req, res, response, headOnly = false) {
   const outHeaders = {}
   for (const [key, value] of response.headers.entries()) {
     if (key.toLowerCase() === 'set-cookie') continue
@@ -196,7 +258,33 @@ async function writeWebResponse(res, response, headOnly = false) {
     return
   }
 
-  const buffer = Buffer.from(await response.arrayBuffer())
+  let buffer = Buffer.from(await response.arrayBuffer())
+  const contentType = String(outHeaders['content-type'] ?? '')
+  if (
+    response.status === 200
+    && !outHeaders['content-encoding']
+    && buffer.byteLength >= DYNAMIC_COMPRESS_MIN_BYTES
+    && COMPRESSIBLE_CONTENT_TYPE.test(contentType)
+  ) {
+    const enc = negotiateEncoding(req.headers['accept-encoding'])
+    if (enc === 'br') {
+      const compressed = brotliCompressSync(buffer, {
+        params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 },
+      })
+      if (compressed.byteLength < buffer.byteLength) {
+        buffer = compressed
+        outHeaders['content-encoding'] = 'br'
+      }
+      outHeaders.vary = appendVary(outHeaders.vary, 'Accept-Encoding')
+    } else if (enc === 'gzip') {
+      const compressed = gzipSync(buffer, { level: 1 })
+      if (compressed.byteLength < buffer.byteLength) {
+        buffer = compressed
+        outHeaders['content-encoding'] = 'gzip'
+      }
+      outHeaders.vary = appendVary(outHeaders.vary, 'Accept-Encoding')
+    }
+  }
   outHeaders['content-length'] = buffer.byteLength
   res.writeHead(response.status, outHeaders)
   res.end(buffer)
@@ -311,8 +399,12 @@ export function createServer(options = {}) {
     },
   })
 
-  // Warm the small metadata/stats read caches on startup (same as upstream).
-  Promise.all([repository.getMeta(), repository.getStats()]).catch(() => {})
+  // Warm the pre-indexed catalog snapshot on startup.
+  repository.getBootstrap().catch(() => {})
+
+  const staticCache = new Map()
+  const apiCompressionCache = new Map()
+  const staticCacheCheckMs = parseNonNegativeInt(options.staticCacheCheckMs, 1000)
 
   const syncLockKey = `node:${dbPath}`
   let closed = false
@@ -362,6 +454,7 @@ export function createServer(options = {}) {
     resolveClientIp: (request) => requestClientIps.get(request) ?? 'unknown',
     turnstileSecretKey: options.turnstileSecretKey ?? process.env.SZMS_TURNSTILE_SECRET_KEY ?? '',
     turnstileFetchImpl: options.turnstileFetchImpl ?? globalThis.fetch,
+    publicCacheControl: DEFAULT_NODE_PUBLIC_CACHE_CONTROL,
   })
 
   function sendText(res, status, text, headOnly = false) {
@@ -375,29 +468,192 @@ export function createServer(options = {}) {
     else res.end(payload)
   }
 
-  async function sendFile(req, res, filePath, headOnly = false) {
-    const info = await stat(filePath)
-    if (!info.isFile()) return false
+  function sendStaticJson(res, status, payloadBuf, extraHeaders = null, headOnly = false) {
+    res.writeHead(status, {
+      ...SECURITY_HEADERS,
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      ...(extraHeaders ?? {}),
+      'Content-Length': payloadBuf.byteLength,
+    })
+    if (headOnly) res.end()
+    else res.end(payloadBuf)
+  }
+
+  const METHOD_NOT_ALLOWED_STATIC_BODY = Buffer.from(
+    JSON.stringify({ error: { code: 'method_not_allowed', message: '只支持 GET / HEAD' } }),
+  )
+  const ITEM_NOT_FOUND_BODY = Buffer.from(
+    JSON.stringify({ error: { code: 'not_found', message: '找不到这条记录' } }),
+  )
+
+  function getCompressedApiEntry(encoded) {
+    let cached = apiCompressionCache.get(encoded.etag)
+    if (cached) return cached
+    const raw = Buffer.from(encoded.bytes.buffer, encoded.bytes.byteOffset, encoded.bytes.byteLength)
+    cached = buildCompressedVariants(raw, { minBytes: STATIC_COMPRESS_MIN_BYTES, brQuality: 5, gzipLevel: 6 })
+    if (apiCompressionCache.size >= MAX_API_COMPRESSION_CACHE) {
+      apiCompressionCache.delete(apiCompressionCache.keys().next().value)
+    }
+    apiCompressionCache.set(encoded.etag, cached)
+    return cached
+  }
+
+  function matchPublicCatalogRoute(url) {
+    const pathname = url.pathname
+    switch (pathname) {
+      case '/api/bootstrap': return { kind: 'bootstrap', param: null }
+      case '/api/meta': return { kind: 'meta', param: null }
+      case '/api/stats': return { kind: 'stats', param: null }
+      case '/api/tips': return { kind: 'tips', param: null }
+      case '/api/shop-options': return { kind: 'shopOptions', param: null }
+      case '/api/warnings': return { kind: 'warnings', param: url.searchParams.get('q') ?? '' }
+      case '/api/suggest': return {
+        kind: 'suggest',
+        param: { q: url.searchParams.get('q') ?? '', limit: url.searchParams.get('limit') ?? 6 },
+      }
+      case '/api/items': return { kind: 'items', param: Object.fromEntries(url.searchParams) }
+      default: {
+        if (!pathname.startsWith('/api/items/')) return null
+        const segment = pathname.slice('/api/items/'.length)
+        if (!segment || segment.includes('/')) return null
+        const decoded = decodePath(segment)
+        if (decoded === null) return null
+        return { kind: 'item', param: decoded }
+      }
+    }
+  }
+
+  async function tryServePublicApiFast(req, res, url, headOnly) {
+    if (url.pathname === '/api/random') {
+      const params = {
+        category: url.searchParams.get('category') ?? '',
+        district: url.searchParams.get('district') ?? '',
+        exclude: url.searchParams.get('exclude') ?? '',
+      }
+      const syncPick = repository.tryRandomItemSync(params)
+      const data = syncPick.hit ? syncPick.value : await repository.randomItem(params)
+      const payload = Buffer.from(JSON.stringify(data))
+      sendStaticJson(res, 200, payload, null, headOnly)
+      return true
+    }
+
+    if (hasViewerCookieHeader(req.headers.cookie)) return false
+    const matched = matchPublicCatalogRoute(url)
+    if (!matched) return false
+
+    let encoded
+    const syncHit = repository.tryGetEncodedPublicSync(matched.kind, matched.param)
+    if (syncHit.hit) {
+      encoded = syncHit.encoded
+    } else {
+      encoded = await repository.getEncodedPublic(matched.kind, matched.param)
+    }
+
+    if (!encoded) {
+      sendStaticJson(res, 404, ITEM_NOT_FOUND_BODY, null, headOnly)
+      return true
+    }
+
+    const baseHeaders = {
+      ...SECURITY_HEADERS,
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': DEFAULT_NODE_PUBLIC_CACHE_CONTROL,
+      ETag: encoded.etag,
+      Vary: 'Accept-Encoding, Cookie',
+    }
+
+    if (matchesIfNoneMatch(req.headers['if-none-match'], encoded.etag)) {
+      res.writeHead(304, baseHeaders)
+      res.end()
+      return true
+    }
+
+    const variants = getCompressedApiEntry(encoded)
+    const enc = negotiateEncoding(req.headers['accept-encoding'])
+    let body = variants.raw
+    if (enc === 'br' && variants.br) {
+      body = variants.br
+      baseHeaders['Content-Encoding'] = 'br'
+    } else if (enc === 'gzip' && variants.gzip) {
+      body = variants.gzip
+      baseHeaders['Content-Encoding'] = 'gzip'
+    }
+    baseHeaders['Content-Length'] = body.byteLength
+    res.writeHead(200, baseHeaders)
+    if (headOnly) res.end()
+    else res.end(body)
+    return true
+  }
+
+  async function loadCachedStaticFile(filePath) {
+    const now = Date.now()
+    const cached = staticCache.get(filePath)
+    if (cached && (staticCacheCheckMs > 0 && now - cached.checkedAt < staticCacheCheckMs)) {
+      return cached
+    }
+
+    let info
+    try {
+      info = await stat(filePath)
+    } catch (error) {
+      staticCache.delete(filePath)
+      throw error
+    }
+    if (!info.isFile()) {
+      staticCache.delete(filePath)
+      return null
+    }
+    if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+      cached.checkedAt = now
+      return cached
+    }
+
+    const raw = await readFile(filePath)
     const type = MIME_TYPES[extname(filePath).toLowerCase()] ?? 'application/octet-stream'
-    const etag = `W/"${info.size.toString(16)}-${Math.trunc(info.mtimeMs).toString(16)}"`
-    const lastModified = new Date(info.mtimeMs).toUTCString()
+    const compressible = COMPRESSIBLE_CONTENT_TYPE.test(type)
+    const variants = compressible
+      ? buildCompressedVariants(raw, { minBytes: STATIC_COMPRESS_MIN_BYTES, brQuality: 6, gzipLevel: 6 })
+      : { raw, br: null, gzip: null }
+    const entry = {
+      mtimeMs: info.mtimeMs,
+      size: info.size,
+      checkedAt: now,
+      type,
+      compressible,
+      etag: `W/"${info.size.toString(16)}-${Math.trunc(info.mtimeMs).toString(16)}"`,
+      lastModified: new Date(info.mtimeMs).toUTCString(),
+      raw: variants.raw,
+      br: variants.br,
+      gzip: variants.gzip,
+    }
+    if (staticCache.size >= MAX_STATIC_CACHE_ENTRIES) {
+      staticCache.delete(staticCache.keys().next().value)
+    }
+    staticCache.set(filePath, entry)
+    return entry
+  }
+
+  async function sendFile(req, res, filePath, headOnly = false) {
+    const entry = await loadCachedStaticFile(filePath)
+    if (!entry) return false
     const cacheHeaders = {
       ...SECURITY_HEADERS,
       'Cache-Control': 'no-cache',
-      ETag: etag,
-      'Last-Modified': lastModified,
+      ETag: entry.etag,
+      'Last-Modified': entry.lastModified,
     }
-    if (type.startsWith('text/html')) cacheHeaders['Content-Security-Policy'] = CSP
+    if (entry.type.startsWith('text/html')) cacheHeaders['Content-Security-Policy'] = CSP
+    if (entry.compressible) cacheHeaders.Vary = 'Accept-Encoding'
 
     let notModified = false
     const ifNoneMatch = req.headers['if-none-match']
     if (typeof ifNoneMatch === 'string' && ifNoneMatch.trim()) {
-      const tags = ifNoneMatch.split(',').map((tag) => tag.trim())
-      notModified = tags.includes('*') || tags.some((tag) => tag.replace(/^W\//, '') === etag.replace(/^W\//, ''))
+      notModified = matchesIfNoneMatch(ifNoneMatch, entry.etag)
     } else {
       const ifModifiedSince = req.headers['if-modified-since']
       const since = typeof ifModifiedSince === 'string' ? Date.parse(ifModifiedSince) : NaN
-      notModified = Number.isFinite(since) && Math.trunc(info.mtimeMs / 1000) * 1000 <= since
+      notModified = Number.isFinite(since) && Math.trunc(entry.mtimeMs / 1000) * 1000 <= since
     }
     if (notModified) {
       res.writeHead(304, cacheHeaders)
@@ -405,12 +661,20 @@ export function createServer(options = {}) {
       return true
     }
 
-    const payload = await readFile(filePath)
+    const enc = entry.compressible ? negotiateEncoding(req.headers['accept-encoding']) : 'identity'
+    let payload = entry.raw
     const headers = {
       ...cacheHeaders,
-      'Content-Type': type,
-      'Content-Length': payload.length,
+      'Content-Type': entry.type,
     }
+    if (enc === 'br' && entry.br) {
+      payload = entry.br
+      headers['Content-Encoding'] = 'br'
+    } else if (enc === 'gzip' && entry.gzip) {
+      payload = entry.gzip
+      headers['Content-Encoding'] = 'gzip'
+    }
+    headers['Content-Length'] = payload.byteLength
     res.writeHead(200, headers)
     if (headOnly) res.end()
     else res.end(payload)
@@ -468,15 +732,35 @@ export function createServer(options = {}) {
         return
       }
 
+      const pathname = url.pathname
+      const isApi = pathname === '/api' || pathname.startsWith('/api/')
+      const isMap = /^\/go\/map\/[^/]+$/.test(pathname)
+
+      // Fast path 1: static assets & SPA shell bypass Web Request/Response construction.
+      if (!isApi && !isMap) {
+        if (method !== 'GET' && method !== 'HEAD') {
+          sendStaticJson(res, 405, METHOD_NOT_ALLOWED_STATIC_BODY, { Allow: 'GET, HEAD' }, headOnly)
+          return
+        }
+        await handleStatic(req, res, pathname, headOnly)
+        return
+      }
+
+      // Fast path 2: anonymous public catalog APIs serve pre-encoded/pre-compressed buffers directly.
+      if (isApi && (method === 'GET' || method === 'HEAD')) {
+        const handled = await tryServePublicApiFast(req, res, url, headOnly)
+        if (handled) return
+      }
+
       const webRequest = toWebRequest(req, url)
       requestClientIps.set(webRequest, resolveNodeClientIp(req, { trustCfHeaders }))
       const response = await app.fetch(webRequest)
       if (response) {
-        await writeWebResponse(res, response, headOnly)
+        await writeWebResponse(req, res, response, headOnly)
         return
       }
 
-      await handleStatic(req, res, url.pathname, headOnly)
+      await handleStatic(req, res, pathname, headOnly)
     } catch (error) {
       if (!res.headersSent) {
         console.error('[szms] request failed:', error)
@@ -529,6 +813,7 @@ export function createServer(options = {}) {
       })
         .then((result) => {
           if (closed) return
+          if (result?.changed) repository.invalidate?.()
           console.log(
             `[szms] automatic sync (${result.docId}): status=${result.status}, `
             + `shops=+${result.summary.shops.inserted}/~${result.summary.shops.updated}/-${result.summary.shops.hidden}`,
@@ -546,6 +831,8 @@ export function createServer(options = {}) {
     closed = true
     if (backupTimer) clearInterval(backupTimer)
     if (syncTimer) clearInterval(syncTimer)
+    staticCache.clear()
+    apiCompressionCache.clear()
     try { repository.close() } catch { /* already closed */ }
     try { community.close() } catch { /* already closed */ }
   })

@@ -9,6 +9,7 @@
  * Zero node:* imports.
  */
 import { buildCenteredMapLink, buildMapLink, hasExplicitMapLink } from '../../frontend/src/lib/map.js'
+import { matchesIfNoneMatch } from './catalog-cache.mjs'
 import { mintSignedGuestToken, randomBase64Url, verifySignedGuestToken } from './crypto.mjs'
 import { createRateLimiter, extractClientIp, verifyTurnstileToken } from './rate-limit.mjs'
 import { createR2Backup, getR2Backup, listR2Backups } from './r2-backup.mjs'
@@ -22,11 +23,26 @@ export const SESSION_MAX_AGE_SECONDS = 30 * 24 * 60 * 60
 export const GUEST_MAX_AGE_SECONDS = 365 * 24 * 60 * 60
 export const MAX_JSON_BYTES = 64 * 1024
 export const MAX_ADMIN_SYNC_JSON_BYTES = 4 * 1024 * 1024
+export const DEFAULT_NODE_PUBLIC_CACHE_CONTROL = 'public, max-age=0, must-revalidate'
+export const DEFAULT_CF_PUBLIC_CACHE_CONTROL = 'public, max-age=15, s-maxage=60, stale-while-revalidate=300'
 
 export const DEFAULT_GUEST_MINT_LIMIT = 3
 export const DEFAULT_GUEST_MINT_WINDOW_MS = 10 * 60 * 1000
 export const DEFAULT_GUEST_WRITE_LIMIT = 20
 export const DEFAULT_GUEST_WRITE_WINDOW_MS = 60 * 1000
+
+export function hasViewerCookieHeader(cookieHeader) {
+  if (!cookieHeader) return false
+  for (const part of String(cookieHeader).split(';')) {
+    const idx = part.indexOf('=')
+    if (idx < 0) continue
+    const key = part.slice(0, idx).trim()
+    if ((key === SESSION_COOKIE || key === GUEST_COOKIE) && part.slice(idx + 1).trim()) {
+      return true
+    }
+  }
+  return false
+}
 
 export const SECURITY_HEADERS = Object.freeze({
   'X-Content-Type-Options': 'nosniff',
@@ -303,10 +319,139 @@ export function createFetchHandler({
   resolveClientIp = null,
   turnstileSecretKey = '',
   turnstileFetchImpl = globalThis.fetch,
+  edgeCache = null,
+  edgeCacheKeys = null,
+  publicCacheControl = DEFAULT_NODE_PUBLIC_CACHE_CONTROL,
+  onCatalogMutated = null,
 }) {
   const configuredGuestSecret = typeof guestSecret === 'string' ? guestSecret.trim() : ''
   let ephemeralGuestSecret = null
   let warnedMissingGuestSecret = false
+  const trackedEdgeKeys = edgeCacheKeys ?? new Set()
+  const MAX_TRACKED_EDGE_KEYS = 512
+  const CANONICAL_PURGE_PATHS = [
+    '/api/bootstrap',
+    '/api/meta',
+    '/api/stats',
+    '/api/tips',
+    '/api/warnings',
+    '/api/items',
+    '/api/shop-options',
+  ]
+
+  function trackEdgeKey(urlString) {
+    if (!urlString) return
+    if (trackedEdgeKeys.has(urlString)) return
+    if (trackedEdgeKeys.size >= MAX_TRACKED_EDGE_KEYS) {
+      trackedEdgeKeys.delete(trackedEdgeKeys.values().next().value)
+    }
+    trackedEdgeKeys.add(urlString)
+  }
+
+  function runBackground(ctx, promise) {
+    if (typeof ctx?.waitUntil === 'function') {
+      ctx.waitUntil(promise)
+      return true
+    }
+    return false
+  }
+
+  async function notifyCatalogMutated(origin, ctx, extraPaths = []) {
+    repository.invalidate?.()
+    try {
+      onCatalogMutated?.({ origin, extraPaths })
+    } catch {
+      // Ignore observer errors.
+    }
+    if (!edgeCache || typeof edgeCache.delete !== 'function') return
+    const urls = new Set(trackedEdgeKeys)
+    trackedEdgeKeys.clear()
+    if (origin) {
+      for (const path of CANONICAL_PURGE_PATHS) urls.add(`${origin}${path}`)
+      for (const path of extraPaths) {
+        if (path) urls.add(`${origin}${path}`)
+      }
+    }
+    const deletes = []
+    for (const targetUrl of urls) {
+      try {
+        deletes.push(Promise.resolve(edgeCache.delete(new Request(targetUrl, { method: 'GET' }))).catch(() => false))
+      } catch {
+        // Ignore malformed URLs or cache errors.
+      }
+    }
+    if (deletes.length === 0) return
+    const all = Promise.allSettled(deletes)
+    if (!runBackground(ctx, all)) {
+      await all
+    }
+  }
+
+  function buildPublicHeaders(etag, cacheControl) {
+    return new Headers({
+      ...SECURITY_HEADERS,
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': cacheControl,
+      ETag: etag,
+      Vary: 'Accept-Encoding, Cookie',
+    })
+  }
+
+  async function servePublicCatalog(request, url, ctx, headOnly, kind, param = null) {
+    const hasCookie = hasViewerCookieHeader(request.headers.get('cookie'))
+    const ifNoneMatch = request.headers.get('if-none-match')
+
+    if (!hasCookie && edgeCache && typeof edgeCache.match === 'function') {
+      const cacheReq = new Request(url.href, { method: 'GET' })
+      try {
+        const cached = await edgeCache.match(cacheReq)
+        if (cached) {
+          const cachedEtag = cached.headers.get('etag')
+          if (matchesIfNoneMatch(ifNoneMatch, cachedEtag)) {
+            if (cached.body) {
+              try { await cached.body.cancel() } catch { /* ignore */ }
+            }
+            return new Response(null, { status: 304, headers: new Headers(cached.headers) })
+          }
+          if (headOnly) {
+            if (cached.body) {
+              try { await cached.body.cancel() } catch { /* ignore */ }
+            }
+            return new Response(null, { status: cached.status, headers: new Headers(cached.headers) })
+          }
+          return cached
+        }
+      } catch {
+        // Fall through to origin on cache API error.
+      }
+    }
+
+    const encoded = typeof repository.getEncodedPublic === 'function'
+      ? await repository.getEncodedPublic(kind, param)
+      : null
+    if (!encoded) {
+      return jsonResponse(404, { error: { code: 'not_found', message: '找不到这条记录' } }, { headOnly })
+    }
+
+    const cacheControl = hasCookie ? 'private, no-store' : publicCacheControl
+    const headers = buildPublicHeaders(encoded.etag, cacheControl)
+
+    if (!hasCookie && edgeCache && typeof edgeCache.put === 'function') {
+      const cacheReq = new Request(url.href, { method: 'GET' })
+      const cacheRes = new Response(encoded.bytes, { status: 200, headers: new Headers(headers) })
+      trackEdgeKey(url.href)
+      const putPromise = Promise.resolve(edgeCache.put(cacheReq, cacheRes)).catch(() => {})
+      if (!runBackground(ctx, putPromise)) {
+        await putPromise
+      }
+    }
+
+    if (matchesIfNoneMatch(ifNoneMatch, encoded.etag)) {
+      return new Response(null, { status: 304, headers })
+    }
+
+    return new Response(headOnly ? null : encoded.bytes, { status: 200, headers })
+  }
 
   function resolveGuestSecret() {
     if (configuredGuestSecret) return configuredGuestSecret
@@ -518,7 +663,7 @@ export function createFetchHandler({
     }
   }
 
-  async function handleApiGetOrHead(request, url, pathname, headOnly) {
+  async function handleApiGetOrHead(request, url, pathname, headOnly, ctx) {
     const query = Object.fromEntries(url.searchParams)
 
     if (pathname === '/api/health') {
@@ -551,7 +696,7 @@ export function createFetchHandler({
 
     if (pathname === '/api/auth/me') {
       const { user } = await resolveRequestViewer(request)
-      return jsonResponse(200, { user }, { headOnly })
+      return jsonResponse(200, { user }, { headOnly, headers: { 'Cache-Control': 'private, no-store', Vary: 'Cookie' } })
     }
 
     if (pathname === '/api/admin/users') {
@@ -616,8 +761,12 @@ export function createFetchHandler({
       return new Response(headOnly ? null : backup.body, { status: 200, headers })
     }
 
+    if (pathname === '/api/bootstrap') {
+      return servePublicCatalog(request, url, ctx, headOnly, 'bootstrap')
+    }
+
     if (pathname === '/api/shop-options') {
-      return jsonResponse(200, { shops: await repository.listShopOptions() }, { headOnly })
+      return servePublicCatalog(request, url, ctx, headOnly, 'shopOptions')
     }
 
     if (pathname === '/api/submissions') {
@@ -630,12 +779,18 @@ export function createFetchHandler({
     }
 
     if (pathname === '/api/meta') {
-      return jsonResponse(200, await repository.getMeta(), { headOnly })
+      return servePublicCatalog(request, url, ctx, headOnly, 'meta')
     }
 
     if (pathname === '/api/items') {
+      if (!hasViewerCookieHeader(request.headers.get('cookie'))) {
+        return servePublicCatalog(request, url, ctx, headOnly, 'items', query)
+      }
       const { viewer } = await resolveRequestViewer(request)
-      return jsonResponse(200, await repository.listItems(query, viewer), { headOnly })
+      return jsonResponse(200, await repository.listItems(query, viewer), {
+        headOnly,
+        headers: { 'Cache-Control': 'private, no-store', Vary: 'Cookie' },
+      })
     }
 
     if (pathname === '/api/random') {
@@ -652,34 +807,43 @@ export function createFetchHandler({
       if (id === null) {
         return jsonResponse(400, { error: { code: 'bad_request', message: '无效的记录编号' } }, { headOnly })
       }
+      if (!hasViewerCookieHeader(request.headers.get('cookie'))) {
+        return servePublicCatalog(request, url, ctx, headOnly, 'item', id)
+      }
       const { viewer } = await resolveRequestViewer(request)
       const found = await repository.getItem(id, viewer)
       if (!found) {
         return jsonResponse(404, { error: { code: 'not_found', message: '找不到这条记录' } }, { headOnly })
       }
-      return jsonResponse(200, found, { headOnly })
+      return jsonResponse(200, found, {
+        headOnly,
+        headers: { 'Cache-Control': 'private, no-store', Vary: 'Cookie' },
+      })
     }
 
     if (pathname === '/api/suggest') {
-      return jsonResponse(200, await repository.suggest(query.q ?? '', query.limit ?? 6), { headOnly })
+      return servePublicCatalog(request, url, ctx, headOnly, 'suggest', {
+        q: query.q ?? '',
+        limit: query.limit ?? 6,
+      })
     }
 
     if (pathname === '/api/warnings') {
-      return jsonResponse(200, await repository.listWarnings(query.q ?? ''), { headOnly })
+      return servePublicCatalog(request, url, ctx, headOnly, 'warnings', query.q ?? '')
     }
 
     if (pathname === '/api/tips') {
-      return jsonResponse(200, await repository.listTips(), { headOnly })
+      return servePublicCatalog(request, url, ctx, headOnly, 'tips')
     }
 
     if (pathname === '/api/stats') {
-      return jsonResponse(200, await repository.getStats(), { headOnly })
+      return servePublicCatalog(request, url, ctx, headOnly, 'stats')
     }
 
     return jsonResponse(404, { error: { code: 'not_found', message: '接口不存在' } }, { headOnly })
   }
 
-  async function handleApiPost(request, url, pathname) {
+  async function handleApiPost(request, url, pathname, ctx) {
     requireCsrf(request, url)
     const secure = requestIsSecure(request, url)
 
@@ -703,6 +867,7 @@ export function createFetchHandler({
         guestHash: actor.guestHash,
         shopId: id,
       })
+      await notifyCatalogMutated(url.origin, ctx, [`/api/items/${encodeURIComponent(result.shopId || id)}`])
       const extraHeaders = actor.issuedGuestCookie
         ? { 'Set-Cookie': buildCookieHeader(GUEST_COOKIE, actor.issuedGuestCookie, GUEST_MAX_AGE_SECONDS, secure) }
         : null
@@ -721,6 +886,10 @@ export function createFetchHandler({
         recommendationId: id,
         value: body.value,
       })
+      await notifyCatalogMutated(url.origin, ctx, [
+        result.shopId ? `/api/items/${encodeURIComponent(result.shopId)}` : null,
+        `/api/items/${encodeURIComponent(id)}`,
+      ])
       const extraHeaders = actor.issuedGuestCookie
         ? { 'Set-Cookie': buildCookieHeader(GUEST_COOKIE, actor.issuedGuestCookie, GUEST_MAX_AGE_SECONDS, secure) }
         : null
@@ -733,6 +902,7 @@ export function createFetchHandler({
       const id = decodePath(reviewWithdrawMatch[1])
       if (id === null) throw apiError(400, 'bad_request', '无效的店铺编号')
       const result = await community.withdrawShopReview({ userId: user.id, shopId: id })
+      await notifyCatalogMutated(url.origin, ctx, [`/api/items/${encodeURIComponent(id)}`])
       return jsonResponse(200, result)
     }
 
@@ -747,6 +917,7 @@ export function createFetchHandler({
         shopId: id,
         content: body.content,
       })
+      await notifyCatalogMutated(url.origin, ctx, [`/api/items/${encodeURIComponent(id)}`])
       return jsonResponse(200, { review })
     }
 
@@ -761,6 +932,9 @@ export function createFetchHandler({
         reviewId: id,
         hidden: body.hidden,
       })
+      await notifyCatalogMutated(url.origin, ctx, [
+        review?.shopId ? `/api/items/${encodeURIComponent(review.shopId)}` : null,
+      ])
       return jsonResponse(200, { review })
     }
 
@@ -864,6 +1038,9 @@ export function createFetchHandler({
         ...(syncConfig?.maxStatements !== undefined ? { maxStatements: syncConfig.maxStatements } : {}),
         beforeWrite: syncConfig?.beforeWrite ?? null,
       })
+      if (result?.changed) {
+        await notifyCatalogMutated(url.origin, ctx)
+      }
       return jsonResponse(200, result)
     }
 
@@ -912,6 +1089,12 @@ export function createFetchHandler({
         decision: body.decision,
         note: body.note ?? '',
       })
+      if (body.decision === 'approve') {
+        const extra = []
+        if (result?.result?.shopId) extra.push(`/api/items/${encodeURIComponent(result.result.shopId)}`)
+        if (result?.submission?.targetShopId) extra.push(`/api/items/${encodeURIComponent(result.submission.targetShopId)}`)
+        await notifyCatalogMutated(url.origin, ctx, extra)
+      }
       return jsonResponse(200, result)
     }
 
@@ -974,9 +1157,9 @@ export function createFetchHandler({
     try {
       if (isApi) {
         if (method === 'POST') {
-          return await handleApiPost(request, url, pathname)
+          return await handleApiPost(request, url, pathname, ctx)
         }
-        return await handleApiGetOrHead(request, url, pathname, headOnly)
+        return await handleApiGetOrHead(request, url, pathname, headOnly, ctx)
       }
       return await handleMapRedirect(url, pathname, headOnly, ctx)
     } catch (error) {

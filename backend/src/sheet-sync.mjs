@@ -832,6 +832,8 @@ export async function syncSheetToDatabase(adapter, {
     metaUpdates.set('source_content_hash', contentHash)
     metaUpdates.set('last_sync_at', checkedAt)
     metaUpdates.set('last_sync_status', 'synced')
+    const prevCatalogVersion = Number.parseInt(existingAppMeta.get('catalog_version') ?? '0', 10)
+    metaUpdates.set('catalog_version', String((Number.isFinite(prevCatalogVersion) ? prevCatalogVersion : 0) + 1))
     const projectedStatementCount = writeStatements.length + 1
     summary.statementCount = projectedStatementCount
     metaUpdates.set('last_sync_summary', JSON.stringify(summary))
