@@ -542,7 +542,7 @@ test('Cloudflare Workers fetch enforces not_found_handling:none 404, / SPA fallb
     assert.equal(randBody.item.category, 'food')
     assert.ok(randBody.item.primaryRecommendationId)
 
-    for (const spaPath of ['/explore']) {
+    for (const spaPath of ['/explore', '/districts']) {
       const res = await worker.fetch(new Request(`https://szms.example${spaPath}`), env, makeCtx())
       assert.equal(res.status, 200)
       assert.ok(res.headers.get('content-security-policy'))

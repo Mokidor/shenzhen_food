@@ -426,6 +426,10 @@ test('serves SPA shell, ETag/304 static caching, blocks Cloudflare control files
   assert.equal(route.response.status, 200)
   assert.match(route.contentType, /text\/html/)
 
+  const districtsRoute = await get('/districts')
+  assert.equal(districtsRoute.response.status, 200)
+  assert.match(districtsRoute.contentType, /text\/html/)
+
   const detailRoute = await get(`/place/${encodeURIComponent(ANCHOR.oldRecId)}`)
   assert.equal(detailRoute.response.status, 200)
   assert.match(detailRoute.contentType, /text\/html/)

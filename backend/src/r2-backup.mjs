@@ -2,9 +2,9 @@
  * Logical JSON backup and retention manager for Cloudflare D1 + R2 (also works
  * with Node SQLite via the shared DbAdapter).
  *
- * Uses a single transactional `adapter.batch()` snapshot read across all v2
- * operational tables when every table has <= 2000 rows (consistent point-in-time
- * snapshot in one batch), falling back to paginated reads only for oversized
+ * Uses a single transactional `adapter.batch()` snapshot read across all 25 v2
+ * tables when every table has <= 2000 rows (consistent point-in-time snapshot
+ * in 25 D1 statements), falling back to paginated reads only for oversized
  * individual tables.
  */
 import {
@@ -67,7 +67,7 @@ async function readRemainingRows(adapter, table, initialRows) {
 }
 
 /**
- * Export all v2 operational tables into the canonical logical JSON backup payload.
+ * Export all 25 v2 operational tables into the canonical logical JSON backup payload.
  * Uses one atomic `adapter.batch()` read for point-in-time consistency whenever all
  * tables are within SNAPSHOT_BATCH_ROW_CAP (2000 rows).
  */

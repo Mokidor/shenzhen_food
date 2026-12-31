@@ -41,14 +41,19 @@ test('initial JS graph stays under budget and route pages load on demand', () =>
   const homeFiles = new Set([...core, ...staticClosure('pages/home.js')])
   assert.ok(
     ![...homeFiles].some((file) => relative(SRC_DIR, file).split('\\').join('/') === 'components/randomPicker.js'),
-    'random picker module is loaded on demand',
+    'random picker module is loaded on demand from home',
+  )
+  const districtsFiles = new Set([...core, ...staticClosure('pages/districts.js')])
+  assert.ok(
+    ![...districtsFiles].some((file) => relative(SRC_DIR, file).split('\\').join('/') === 'components/randomPicker.js'),
+    'random picker module is loaded on demand from districts',
   )
   const workspaceFiles = new Set([...core, ...staticClosure('pages/workspace.js')])
   assert.ok(
     ![...workspaceFiles].some((file) => relative(SRC_DIR, file).split('\\').join('/') === 'components/adminSyncCard.js'),
     'admin sync card module is loaded on demand only for admins',
   )
-  for (const route of ['home', 'explore', 'place', 'warnings', 'tips', 'dashboard', 'about', 'workspace', 'notFound']) {
+  for (const route of ['home', 'districts', 'explore', 'place', 'warnings', 'tips', 'dashboard', 'about', 'workspace', 'notFound']) {
     const files = new Set([...core, ...staticClosure(`pages/${route}.js`)])
     const bytes = closureBytes(files)
     assert.ok(bytes <= BUDGET_BYTES, `${route} initial JS is ${bytes} bytes, over ${BUDGET_BYTES}`)
