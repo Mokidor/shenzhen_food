@@ -100,8 +100,10 @@ function generateSyncStatementsFromDb(db, syncTs, contentHash) {
   const push = (sql) => statements.push(assertD1StatementSafe(sql))
 
   // 1. Sync source-owned app_meta keys (upsert present, delete absent source keys).
+  //    Never overwrite remote runtime catalog_version with a local literal; step 9 increments it atomically.
   const metaRows = db.prepare(`SELECT key, value FROM app_meta ORDER BY ${TABLE_ORDER_BY.app_meta}`).all()
   const metaMap = new Map(metaRows.map((row) => [row.key, row.value]))
+  metaMap.delete('catalog_version')
   metaMap.set('source_content_hash', contentHash)
   for (const [key, value] of [...metaMap.entries()].sort((a, b) => compareCodePoints(a[0], b[0]))) {
     push(
@@ -244,6 +246,13 @@ function generateSyncStatementsFromDb(db, syncTs, contentHash) {
     `UPDATE "shops" SET "search_text" = LOWER("search_text" || COALESCE((${userTerms}), '')) `
     + `WHERE "origin" = 'sheet' AND "updated_at" = ${sqlLiteral(syncTs)} `
     + 'AND EXISTS (SELECT 1 FROM "recommendations" r WHERE r."shop_id" = "shops"."id" AND r."origin" = \'user\' AND r."status" = \'published\');',
+  )
+
+  // 9. Atomically bump remote catalog_version so warm Cloudflare Worker isolates refresh immediately.
+  push(
+    'INSERT INTO "app_meta" ("key", "value") VALUES (\'catalog_version\', \'1\') '
+    + 'ON CONFLICT("key") DO UPDATE SET '
+    + '"value" = CAST(COALESCE(CAST(NULLIF("value", \'\') AS INTEGER), 0) + 1 AS TEXT);',
   )
 
   return {

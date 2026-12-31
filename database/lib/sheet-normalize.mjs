@@ -309,6 +309,7 @@ const VOLATILE_META_KEYS = new Set([
   'exported_at',
   'imported_at',
   'source_content_hash',
+  'catalog_version',
   'last_sync_at',
   'last_sync_checked_at',
   'last_sync_status',

@@ -292,13 +292,22 @@ export function render(container, ctx) {
   const load = async () => {
     setChildren(content, h('div', { class: 'home-loading' }, skeletonCards({ count: 6 })))
     try {
-      const [meta, stats, tips, warnings] = await Promise.all([
-        api.meta({ signal: ctx.signal }),
-        api.stats({ signal: ctx.signal }),
-        api.tips({ signal: ctx.signal }),
-        api.warnings('', { signal: ctx.signal }),
-      ])
+      let bundle
+      try {
+        bundle = await api.bootstrap({ signal: ctx.signal })
+      } catch (error) {
+        if (isAbortError(error) || ctx.signal.aborted) return
+        if (error?.status !== 404) throw error
+        const [meta, stats, tips, warnings] = await Promise.all([
+          api.meta({ signal: ctx.signal }),
+          api.stats({ signal: ctx.signal }),
+          api.tips({ signal: ctx.signal }),
+          api.warnings('', { signal: ctx.signal }),
+        ])
+        bundle = { meta, stats, tips, warnings }
+      }
       if (ctx.signal.aborted) return
+      const { meta, stats, tips, warnings } = bundle
       pickerMeta = meta
       fillHeroStats(heroStats, stats, meta)
       setChildren(content, ...renderHomeContent({ meta, stats, tips, warnings }))

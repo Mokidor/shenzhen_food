@@ -938,3 +938,48 @@ test('live snapshot: sheet-normalize.mjs & export-d1.mjs match build-v2.mjs row-
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('catalog_version is volatile for contentHash and export-d1.mjs atomically increments remote D1 catalog_version without local overwrite', async () => {
+  const { canonicalSourceContentJson } = await import('../lib/sheet-normalize.mjs')
+  const dir = mkdtempSync(join(tmpdir(), 'szms-d1-catver-'))
+  const localDbPath = join(dir, 'local.sqlite')
+  const remoteDbPath = join(dir, 'remote-d1.sqlite')
+  try {
+    // 1) canonicalSourceContentJson ignores catalog_version changes.
+    const raw = JSON.parse(readFileSync(fixturePath, 'utf8'))
+    const norm = await normalizeSheetToV2(raw)
+    const baseJson = canonicalSourceContentJson(norm)
+    const withCatVerJson = canonicalSourceContentJson({
+      ...norm,
+      appMeta: [...norm.appMeta, { key: 'catalog_version', value: '999' }],
+    })
+    assert.equal(withCatVerJson, baseJson, 'catalog_version must not affect canonical source content hash')
+
+    // 2) Export from a local DB with catalog_version='2' and NO pre-stored source_content_hash
+    //    must compute the exact same contentHash AND increment remote D1 catalog_version from '50' to '51'.
+    buildV2Database({ sourcePath: fixturePath, dbPath: localDbPath })
+    const localDb = new DatabaseSync(localDbPath)
+    localDb.prepare("DELETE FROM app_meta WHERE key = 'source_content_hash'").run()
+    localDb.prepare("INSERT INTO app_meta(key, value) VALUES ('catalog_version', '2')").run()
+    localDb.close()
+
+    const exported = exportD1Sql({ dbPath: localDbPath, syncTs: '2026-12-30T04:00:00.000Z' })
+    assert.equal(exported.contentHash, norm.contentHash)
+    assert.ok(!exported.sql.includes("VALUES ('catalog_version', '2')"), 'must never export local literal catalog_version')
+
+    const remoteD1 = new DatabaseSync(remoteDbPath)
+    remoteD1.exec('PRAGMA foreign_keys = ON')
+    remoteD1.exec(readFileSync(d1InitPath, 'utf8'))
+    remoteD1.prepare("INSERT INTO app_meta(key, value) VALUES ('catalog_version', '50')").run()
+    executeD1Statements(remoteD1, exported.sql)
+    assert.equal(
+      remoteD1.prepare("SELECT value FROM app_meta WHERE key = 'catalog_version'").get()?.value,
+      '51',
+      'export-d1.mjs must atomically increment remote D1 catalog_version (50 -> 51) instead of overwriting with local 2',
+    )
+    remoteD1.close()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+

@@ -468,7 +468,7 @@ export function buildSuggestQuery(q, limit = 6) {
   const terms = splitQueryTerms(query, 8)
   if (terms.length === 0) return null
   const size = Math.min(10, Math.max(1, Number.parseInt(limit, 10) || 6))
-  const like = `%${escapeLike(query)}%`
+  const like = `%${escapeLike(terms.join(' '))}%`
   const likeClauses = terms.map(() => "search_text LIKE ? ESCAPE '\\'").join(' AND ')
   const candidateLimit = Math.min(60, Math.max(size * 8, 24))
   return {
