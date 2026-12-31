@@ -1,7 +1,7 @@
 /**
  * Offline Cloudflare R2 <-> D1 / local SQLite logical JSON backup & restore tool.
  *
- * Uses the shared pure-Web format in `../lib/backup-format.mjs` (23 v2 tables +
+ * Uses the shared pure-Web format in `../lib/backup-format.mjs` (25 v2 tables +
  * SHA-256 integrity digest), matching the Worker R2 backup artifact format.
  *
  * CLI subcommands:
@@ -30,6 +30,12 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 const DEFAULT_DB = resolve(HERE, '../data/szms.sqlite')
 const DEFAULT_SCHEMA = resolve(HERE, '../schema-v2.sql')
 
+/**
+ * Export all 25 v2 tables from a local SQLite database into the shared R2
+ * logical JSON backup payload.
+ * @param {string} dbPath
+ * @param {{ source?: 'd1'|'sqlite', createdAt?: string }} [options]
+ */
 export async function exportSqliteToBackupPayload(dbPath, options = {}) {
   const resolved = resolve(dbPath)
   if (!existsSync(resolved)) throw new Error(`数据库不存在：${resolved}`)
@@ -57,6 +63,12 @@ export async function exportSqliteToBackupPayload(dbPath, options = {}) {
   })
 }
 
+/**
+ * Convert a verified R2 logical JSON backup payload into D1-compatible full
+ * restore SQL (no BEGIN/COMMIT/PRAGMA/sqlite_sequence, every statement < 80 KB,
+ * FK-safe delete & insert ordering including 2-pass `shops.merged_into` handling).
+ * @param {any} payload
+ */
 export async function backupPayloadToD1Sql(payload) {
   const check = await verifyBackupPayload(payload)
   if (!check.ok) {
@@ -66,6 +78,8 @@ export async function backupPayloadToD1Sql(payload) {
   const statements = []
   const push = (sql) => statements.push(assertD1StatementSafe(sql))
 
+  // 1. Delete existing rows in FK-safe reverse order. Clear self-referential
+  //    `shops.merged_into` first so deleting `shops` never trips FKs.
   for (const table of TABLE_DELETE_ORDER) {
     if (table === 'shops') {
       push('UPDATE "shops" SET "status" = \'hidden\', "merged_into" = NULL WHERE "status" = \'merged\';')
@@ -73,6 +87,9 @@ export async function backupPayloadToD1Sql(payload) {
     push(`DELETE FROM ${quotedIdent(table)};`)
   }
 
+  // 2. Insert rows in FK-safe dependency order. For `shops`, insert merged rows
+  //    first with temporary `status = 'hidden', merged_into = NULL` (satisfying
+  //    both CHECK and always-on FK constraints), then restore merged links in pass 2.
   const mergedShops = []
   for (const table of TABLE_INSERT_ORDER) {
     const columns = TABLE_COLUMNS[table]
@@ -100,7 +117,7 @@ export async function backupPayloadToD1Sql(payload) {
   }
 
   const header = [
-    `-- szms Cloudflare D1 logical restore SQL (${TABLE_INSERT_ORDER.length} tables)`,
+    '-- szms Cloudflare D1 logical restore SQL (25 tables)',
     `-- backup_created_at: ${payload.createdAt}`,
     `-- tables_sha256: ${payload.integrity.tablesSha256}`,
     '-- WARNING: Replaces all data in the target D1 database. Apply only to an empty or intended restore target.',
@@ -114,6 +131,11 @@ export async function backupPayloadToD1Sql(payload) {
   }
 }
 
+/**
+ * Restore a verified R2 logical JSON backup payload into a local SQLite database.
+ * Atomically builds a verified shadow DB first, checks integrity + foreign keys,
+ * then renames into `dbPath`.
+ */
 export async function restoreBackupToSqlite(payload, dbPath, options = {}) {
   const { statements, counts, tablesSha256 } = await backupPayloadToD1Sql(payload)
   const resolvedDb = resolve(dbPath)
@@ -193,7 +215,7 @@ if (invokedDirectly) {
     } else {
       console.log('备份校验通过')
       console.log(`  tablesSha256=${result.tablesSha256}`)
-      console.log(`  shops=${result.counts.shops} recommendations=${result.counts.recommendations} reports=${result.counts.reports} users=${result.counts.users} rec_votes=${result.counts.recommendation_votes} reviews=${result.counts.shop_reviews}`)
+      console.log(`  shops=${result.counts.shops} recommendations=${result.counts.recommendations} reports=${result.counts.reports} users=${result.counts.users} rec_votes=${result.counts.recommendation_votes} guest_votes=${result.counts.guest_recommendation_votes} checkins=${result.counts.shop_checkins} reviews=${result.counts.shop_reviews}`)
     }
   } else if (command === 'to-sql') {
     const inPath = parseFlag(rest, '--in', null)

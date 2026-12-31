@@ -86,7 +86,13 @@ docker compose up -d
 - 运行库使用 WAL；服务内默认每 24 小时做一次在线备份（`SZMS_BACKUP_INTERVAL_HOURS`，设为 `0` 关闭；备份目录 `SZMS_BACKUP_DIR`）。服务内备份依赖容器存活，宿主级定时备份更稳。
 - 手动备份：`pnpm backup:db`（`VACUUM INTO` + 完整性检查 + 保留期清理）。
 - 更新源数据：`pnpm sync:db`。它默认先备份，再增量 upsert 源店铺/推荐/报告；消失的源行标记 `hidden`，社区表和用户内容保留。`pnpm build:db` 只用于全新空库，有管理员/用户数据的库会被保护逻辑拒绝。
-- 升级代码引入新表时，建议先停服务，在容器里跑完迁移再启动，避免旧进程仍按旧表结构工作。当前按需执行的迁移/初始化脚本包括 `migrate-votes.mjs`、`migrate-reviews.mjs`、`migrate-wechat.mjs`、`migrate-source-reviews.mjs`；原表追评还要用 `approve-source-commenters.mjs` 批准昵称（可用 `--no-backup` 跳过额外备份）。
+- **已有旧版 VPS 库升级（必读）**：`backend/src/server.mjs` 启动时会自动校验全部 25 张表与 `shop_stats` 关键列（如 `site_checkin_count`、`legacy_like_count`）；若旧库未迁移会直接报错并拒绝启动。先停服务，运行一键幂等迁移（默认先自动备份）再启动：
+  ```bash
+  docker compose stop szms
+  docker compose run --rm szms node database/scripts/migrate-all.mjs
+  docker compose up -d
+  ```
+  强烈建议在 `.env` 配置强随机 `SZMS_GUEST_SECRET` 用于签名游客 Cookie。也可按需单独执行 `migrate-votes.mjs`、`migrate-reviews.mjs`、`migrate-wechat.mjs`、`migrate-source-reviews.mjs`；原表追评还要用 `approve-source-commenters.mjs` 批准昵称（可用 `--no-backup` 跳过额外备份）。
 - 如果宿主机没有 Node/pnpm，可通过 Compose 运行同等脚本：`docker compose run --rm szms node database/scripts/fetch-sheet.mjs`、`docker compose run --rm szms node database/scripts/import-source.mjs`、`docker compose run --rm szms node database/scripts/backup-db.mjs`。原表追评示例：`docker compose run --rm szms node database/scripts/migrate-source-reviews.mjs`，再 `docker compose run --rm szms node database/scripts/approve-source-commenters.mjs 星野 火鸡味锅巴`（昵称按管理员确认的名单替换）；源昵称和已有账号不同名时加 `--alias 牛蛙刺身=牛蛙`。
 
 ## 排障

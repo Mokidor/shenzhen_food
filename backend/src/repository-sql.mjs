@@ -1,6 +1,6 @@
 /**
  * Shared SQL queries, parameter builders, and pure row mappers for both the
- * async (D1/Node) and legacy sync (Node) repositories on the upstream 23-table v2 schema.
+ * async (D1/Node) and legacy sync (Node) repositories on the v2 (d038e1e+) schema.
  *
  * Zero node:* imports — safe for Cloudflare Workers and Pages Functions.
  */
@@ -19,7 +19,7 @@ base AS (
     s.address AS shop_address, s.scope, s.sort_order AS shop_sort_order,
     s.search_text,
     st.recommendation_count, st.report_count,
-    st.site_like_count, st.site_dislike_count,
+    st.site_like_count, st.site_dislike_count, st.site_checkin_count,
     st.legacy_like_count, st.legacy_dislike_count,
     st.source_like_count, st.praise_count, st.criticism_count,
     st.feedback_count, st.checkin_count,
@@ -92,6 +92,7 @@ export const SHOP_TOTALS_SQL = `
     SUM(CASE WHEN status = 'active' AND recommendation_count > 0 THEN source_like_count ELSE 0 END) AS source_likes,
     SUM(CASE WHEN status = 'active' AND recommendation_count > 0 THEN site_like_count ELSE 0 END) AS site_likes,
     SUM(CASE WHEN status = 'active' AND recommendation_count > 0 THEN site_dislike_count ELSE 0 END) AS site_dislikes,
+    SUM(CASE WHEN status = 'active' AND recommendation_count > 0 THEN site_checkin_count ELSE 0 END) AS site_checkins,
     SUM(CASE WHEN status = 'active' AND recommendation_count > 0 THEN checkin_count ELSE 0 END) AS checkins,
     SUM(CASE WHEN status = 'active' AND recommendation_count > 0 THEN praise_count ELSE 0 END) AS praise,
     SUM(CASE WHEN status = 'active' AND recommendation_count > 0 THEN criticism_count ELSE 0 END) AS criticism
@@ -209,6 +210,24 @@ export function chunkArray(items, size = QUERY_CHUNK_SIZE) {
   return chunks
 }
 
+/**
+ * Normalize legacy viewerId (string|null) or viewer object ({ userId, guestHash }).
+ */
+export function normalizeViewer(viewer) {
+  if (!viewer) return { userId: null, guestHash: null, actorKey: null }
+  if (typeof viewer === 'string') {
+    const userId = viewer.trim() || null
+    return { userId, guestHash: null, actorKey: userId ? `user:${userId}` : null }
+  }
+  if (typeof viewer === 'object') {
+    const userId = typeof viewer.userId === 'string' && viewer.userId.trim() ? viewer.userId.trim() : null
+    if (userId) return { userId, guestHash: null, actorKey: `user:${userId}` }
+    const guestHash = typeof viewer.guestHash === 'string' && viewer.guestHash.trim() ? viewer.guestHash.trim() : null
+    if (guestHash) return { userId: null, guestHash, actorKey: `guest:${guestHash}` }
+  }
+  return { userId: null, guestHash: null, actorKey: null }
+}
+
 export function snippetOf(row) {
   const candidates = [
     ...parseJsonArray(row.notes),
@@ -221,6 +240,10 @@ export function snippetOf(row) {
   return flat.length > 150 ? `${flat.slice(0, 150)}…` : flat
 }
 
+/**
+ * Map a base CTE row into the public shop summary shape.
+ * Accepts optional plain-object `extras` (never positional args that `.map(toSummary)` could pollute).
+ */
 export function toSummary(row, extras = null) {
   const extraObj = extras && typeof extras === 'object' && !Array.isArray(extras) ? extras : null
   return {
@@ -238,6 +261,7 @@ export function toSummary(row, extras = null) {
     sourceLikes: row.source_like_count ?? 0,
     siteLikes: row.site_like_count ?? 0,
     siteDislikes: row.site_dislike_count ?? 0,
+    siteCheckins: row.site_checkin_count ?? 0,
     legacyLikes: row.legacy_like_count ?? 0,
     legacyDislikes: row.legacy_dislike_count ?? 0,
     praise: row.praise_count ?? 0,
@@ -250,6 +274,7 @@ export function toSummary(row, extras = null) {
     snippet: snippetOf(row),
     source: { tab: row.source_tab, row: row.source_row },
     ...(extraObj || {}),
+    checkedIn: Boolean(extraObj?.checkedIn),
   }
 }
 
@@ -602,6 +627,7 @@ export function buildStatsResponse({
       sourceLikes: shopTotals?.source_likes ?? 0,
       siteLikes: shopTotals?.site_likes ?? 0,
       siteDislikes: shopTotals?.site_dislikes ?? 0,
+      siteCheckins: shopTotals?.site_checkins ?? 0,
       checkins: shopTotals?.checkins ?? 0,
       praise: shopTotals?.praise ?? 0,
       criticism: shopTotals?.criticism ?? 0,

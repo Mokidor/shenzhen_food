@@ -167,11 +167,15 @@ export function render(container, ctx) {
       const totalFeedback = feedbackTotals(totals)
       const sourcePositive = Number(totals.praise ?? 0) + Number(totals.sourceLikes ?? 0)
       const sitePositive = Number(totals.siteLikes ?? 0)
+      const siteCheckins = Number(totals.siteCheckins ?? 0)
+      const praiseHint = siteCheckins > 0
+        ? `原表 ${formatNumber(sourcePositive)} + 网站 ${formatNumber(sitePositive)} · 打卡 ${formatNumber(siteCheckins)}`
+        : `原表 ${formatNumber(sourcePositive)} + 网站 ${formatNumber(sitePositive)}`
       setChildren(content,
         h('div', { class: 'kpi-grid' },
           kpiCard({ label: '收录店铺', value: totals.places, hint: `${formatNumber(totals.recommendations)} 条推荐归并`, iconName: 'store', tone: 'brand' }),
           kpiCard({ label: '群友贡献人', value: totals.contributors, hint: '按推荐人去重', iconName: 'users' }),
-          kpiCard({ label: '群友夯', value: totalFeedback.positive, hint: `原表 ${formatNumber(sourcePositive)} + 网站 ${formatNumber(sitePositive)}`, iconName: 'thumbsUp', tone: 'good' }),
+          kpiCard({ label: '群友夯', value: totalFeedback.positive, hint: praiseHint, iconName: 'thumbsUp', tone: 'good' }),
           kpiCard({ label: '避雷记录', value: totals.warnings, hint: `${formatNumber(totals.warningGroups)} 组`, iconName: 'alert', tone: 'danger' }),
         ),
         h('div', { class: 'dashboard-grid' },

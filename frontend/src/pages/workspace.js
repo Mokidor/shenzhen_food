@@ -282,7 +282,7 @@ function loginCard(providers = { wechat: {} }, authError = '', { onLoggedIn } = 
     }
   })
 
-  return actionCard('登录', '浏览不需要登录；投稿、审核和管理账号需要登录。', [form])
+  return actionCard('登录', '浏览、打卡和给推荐点夯/拉不需要登录；写文字评价、投稿、审核和管理账号需要登录。', [form])
 }
 
 function bindForm({ form, button, errorBox, payload, request, onSubmitted }) {
@@ -939,7 +939,7 @@ export function render(container, ctx) {
     h('header', { class: 'subpage-head' },
       h('p', { class: 'eyebrow' }, '群友工作台'),
       h('h1', {}, '登录 / 工作台'),
-      h('p', { class: 'page-lead' }, '浏览随便逛，不用登录。投稿、审核和管理账号在这里。'),
+      h('p', { class: 'page-lead' }, '浏览、打卡和给推荐点夯/拉随便逛，不用登录。写文字评价、投稿、审核和管理账号在这里。'),
     ),
     body,
   )

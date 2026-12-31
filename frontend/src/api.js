@@ -77,6 +77,7 @@ export const api = {
     method: 'POST',
     body: { value },
   }),
+  checkinShop: (shopId, options) => request(`/api/shops/${encodeURIComponent(shopId)}/checkin`, { ...options, method: 'POST' }),
   saveReview: (shopId, content, options) => request(`/api/shops/${encodeURIComponent(shopId)}/review`, { ...options, method: 'POST', body: { content } }),
   withdrawReview: (shopId, options) => request(`/api/shops/${encodeURIComponent(shopId)}/review/withdraw`, { ...options, method: 'POST', body: {} }),
   adminReviews: (options) => request('/api/admin/reviews', options),

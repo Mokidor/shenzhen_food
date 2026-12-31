@@ -1,6 +1,5 @@
 /**
- * Unified Web Standard Fetch API application handler for `/api/*` and `/go/map/:id`
- * on the 23-table v2 schema.
+ * Unified Web Standard Fetch API application handler for `/api/*` and `/go/map/:id`.
  *
  * Shared by:
  * - Cloudflare Workers (`worker/index.mjs`)
@@ -10,13 +9,22 @@
  * Zero node:* imports.
  */
 import { buildCenteredMapLink, buildMapLink, hasExplicitMapLink } from '../../frontend/src/lib/map.js'
+import { mintSignedGuestToken, randomBase64Url, verifySignedGuestToken } from './crypto.mjs'
+import { createRateLimiter, extractClientIp, verifyTurnstileToken } from './rate-limit.mjs'
 import { createR2Backup, getR2Backup, listR2Backups } from './r2-backup.mjs'
 
 export const SESSION_COOKIE = 'szms_session'
 export const OAUTH_STATE_COOKIE = 'szms_oauth_state'
+export const GUEST_COOKIE = 'szms_guest'
 export const OAUTH_STATE_SECONDS = 10 * 60
 export const SESSION_MAX_AGE_SECONDS = 30 * 24 * 60 * 60
+export const GUEST_MAX_AGE_SECONDS = 365 * 24 * 60 * 60
 export const MAX_JSON_BYTES = 64 * 1024
+
+export const DEFAULT_GUEST_MINT_LIMIT = 3
+export const DEFAULT_GUEST_MINT_WINDOW_MS = 10 * 60 * 1000
+export const DEFAULT_GUEST_WRITE_LIMIT = 20
+export const DEFAULT_GUEST_WRITE_WINDOW_MS = 60 * 1000
 
 export const SECURITY_HEADERS = Object.freeze({
   'X-Content-Type-Options': 'nosniff',
@@ -283,7 +291,43 @@ export function createFetchHandler({
   r2 = null,
   backupAdapter = null,
   backupKeepDays = 30,
+  guestSecret = '',
+  rateLimiter = createRateLimiter(),
+  guestRateLimits = null,
+  trustCfHeaders = false,
+  trustForwardedFor = false,
+  resolveClientIp = null,
+  turnstileSecretKey = '',
+  turnstileFetchImpl = globalThis.fetch,
 }) {
+  const configuredGuestSecret = typeof guestSecret === 'string' ? guestSecret.trim() : ''
+  let ephemeralGuestSecret = null
+  let warnedMissingGuestSecret = false
+
+  function resolveGuestSecret() {
+    if (configuredGuestSecret) return configuredGuestSecret
+    if (!ephemeralGuestSecret) {
+      ephemeralGuestSecret = randomBase64Url(32)
+      if (!warnedMissingGuestSecret) {
+        warnedMissingGuestSecret = true
+        console.warn('[szms] WARNING: SZMS_GUEST_SECRET is not set; using an ephemeral per-process random secret. Set SZMS_GUEST_SECRET in production.')
+      }
+    }
+    return ephemeralGuestSecret
+  }
+
+  function getClientIp(request) {
+    if (typeof resolveClientIp === 'function') {
+      const ip = resolveClientIp(request)
+      if (ip) return ip
+    }
+    return extractClientIp(request, { trustCfHeaders, trustForwardedFor })
+  }
+
+  const mintLimit = guestRateLimits?.mintLimit ?? DEFAULT_GUEST_MINT_LIMIT
+  const mintWindowMs = guestRateLimits?.mintWindowMs ?? DEFAULT_GUEST_MINT_WINDOW_MS
+  const writeLimit = guestRateLimits?.writeLimit ?? DEFAULT_GUEST_WRITE_LIMIT
+  const writeWindowMs = guestRateLimits?.writeWindowMs ?? DEFAULT_GUEST_WRITE_WINDOW_MS
   const wechat = wechatClient ?? {
     channels: () => ({ service_account: false, website_app: false }),
     authorizationUrl: () => { throw new Error('微信登录通道尚未配置') },
@@ -298,18 +342,112 @@ export function createFetchHandler({
     return `${proto}://${host}`
   }
 
-  async function currentUser(request) {
-    const token = parseCookies(request)[SESSION_COOKIE] || ''
-    return token ? community.getSessionUser(token) : null
+  async function resolveRequestViewer(request) {
+    const cookies = parseCookies(request)
+    const sessionToken = cookies[SESSION_COOKIE] || ''
+    const user = sessionToken ? await community.getSessionUser(sessionToken) : null
+    if (user) {
+      return {
+        user,
+        sessionToken,
+        guestCookieValue: null,
+        viewer: { userId: user.id, guestHash: null },
+      }
+    }
+    const rawGuest = cookies[GUEST_COOKIE] || ''
+    if (rawGuest) {
+      const verified = await verifySignedGuestToken(rawGuest, resolveGuestSecret())
+      if (verified.valid) {
+        return {
+          user: null,
+          sessionToken,
+          guestCookieValue: rawGuest,
+          viewer: { userId: null, guestHash: verified.guestHash },
+        }
+      }
+    }
+    return {
+      user: null,
+      sessionToken,
+      guestCookieValue: null,
+      viewer: { userId: null, guestHash: null },
+    }
   }
 
   async function requireUser(request, roles = []) {
-    const user = await currentUser(request)
+    const { user } = await resolveRequestViewer(request)
     if (!user) throw apiError(401, 'unauthenticated', '请先登录')
     if (roles.length > 0 && !roles.includes(user.role)) {
       throw apiError(403, 'forbidden', '没有权限执行这个操作')
     }
     return user
+  }
+
+  /**
+   * Resolve the actor for guest-enabled feedback endpoints (`/recommendations/:id/vote`
+   * and `/shops/:id/checkin`). Enforces per-IP sliding-window rate limits, HMAC-signed
+   * `szms_guest` verification, and optional Turnstile verification BEFORE any DB write.
+   */
+  async function resolveFeedbackActor(request, body = null) {
+    const context = await resolveRequestViewer(request)
+    if (context.user) {
+      return {
+        userId: context.user.id,
+        guestHash: null,
+        issuedGuestCookie: null,
+      }
+    }
+
+    const clientIp = getClientIp(request)
+    const writeCheck = rateLimiter.consume(`guest_write:${clientIp}`, {
+      limit: writeLimit,
+      windowMs: writeWindowMs,
+    })
+    if (!writeCheck.allowed) {
+      throw apiError(429, 'rate_limited', '操作太频繁，请稍后再试', {
+        headers: { 'Retry-After': String(writeCheck.retryAfterSeconds) },
+      })
+    }
+
+    if (context.guestCookieValue && context.viewer.guestHash) {
+      return {
+        userId: null,
+        guestHash: context.viewer.guestHash,
+        issuedGuestCookie: null,
+      }
+    }
+
+    if (turnstileSecretKey) {
+      const token = (typeof body?.turnstileToken === 'string' && body.turnstileToken)
+        || request.headers.get('x-turnstile-token')
+        || ''
+      const check = await verifyTurnstileToken({
+        secretKey: turnstileSecretKey,
+        token,
+        remoteIp: clientIp,
+        fetchImpl: turnstileFetchImpl,
+      })
+      if (!check.ok) {
+        throw apiError(403, check.code || 'turnstile_failed', check.message || '人机验证未通过')
+      }
+    }
+
+    const mintCheck = rateLimiter.consume(`guest_mint:${clientIp}`, {
+      limit: mintLimit,
+      windowMs: mintWindowMs,
+    })
+    if (!mintCheck.allowed) {
+      throw apiError(429, 'rate_limited', '操作太频繁，请稍后再试', {
+        headers: { 'Retry-After': String(mintCheck.retryAfterSeconds) },
+      })
+    }
+
+    const minted = await mintSignedGuestToken(resolveGuestSecret())
+    return {
+      userId: null,
+      guestHash: minted.guestHash,
+      issuedGuestCookie: minted.cookieValue,
+    }
   }
 
   async function handleWechatCallback(request, url) {
@@ -334,7 +472,7 @@ export function createFetchHandler({
         return redirectError('wechat_not_configured')
       }
       if (oauth.mode === 'bind') {
-        const viewer = await currentUser(request)
+        const { user: viewer } = await resolveRequestViewer(request)
         if (!viewer || viewer.id !== oauth.userId) {
           return redirectError('bind_session_mismatch')
         }
@@ -345,7 +483,7 @@ export function createFetchHandler({
       }
       const identity = await wechat.exchangeCode({ channel: oauth.channel, code })
       if (oauth.mode === 'bind') {
-        const viewer = await currentUser(request)
+        const { user: viewer } = await resolveRequestViewer(request)
         if (!viewer || viewer.id !== oauth.userId) {
           return redirectError('bind_session_mismatch')
         }
@@ -392,7 +530,10 @@ export function createFetchHandler({
     }
 
     if (pathname === '/api/auth/providers') {
-      return jsonResponse(200, { wechat: wechat.channels() }, { headOnly })
+      return jsonResponse(200, {
+        wechat: wechat.channels(),
+        turnstileEnabled: Boolean(turnstileSecretKey),
+      }, { headOnly })
     }
 
     if (pathname === '/api/auth/wechat/callback') {
@@ -405,7 +546,8 @@ export function createFetchHandler({
     }
 
     if (pathname === '/api/auth/me') {
-      return jsonResponse(200, { user: await currentUser(request) }, { headOnly })
+      const { user } = await resolveRequestViewer(request)
+      return jsonResponse(200, { user }, { headOnly })
     }
 
     if (pathname === '/api/admin/users') {
@@ -471,8 +613,8 @@ export function createFetchHandler({
     }
 
     if (pathname === '/api/items') {
-      const viewer = await currentUser(request)
-      return jsonResponse(200, await repository.listItems(query, viewer?.id ?? null), { headOnly })
+      const { viewer } = await resolveRequestViewer(request)
+      return jsonResponse(200, await repository.listItems(query, viewer), { headOnly })
     }
 
     if (pathname === '/api/random') {
@@ -489,8 +631,8 @@ export function createFetchHandler({
       if (id === null) {
         return jsonResponse(400, { error: { code: 'bad_request', message: '无效的记录编号' } }, { headOnly })
       }
-      const viewer = await currentUser(request)
-      const found = await repository.getItem(id, viewer?.id ?? null)
+      const { viewer } = await resolveRequestViewer(request)
+      const found = await repository.getItem(id, viewer)
       if (!found) {
         return jsonResponse(404, { error: { code: 'not_found', message: '找不到这条记录' } }, { headOnly })
       }
@@ -521,25 +663,47 @@ export function createFetchHandler({
     const secure = requestIsSecure(request, url)
 
     if (pathname === '/api/auth/logout') {
-      const token = parseCookies(request)[SESSION_COOKIE] || ''
+      const cookies = parseCookies(request)
+      const token = cookies[SESSION_COOKIE] || ''
       if (token) await community.revokeSession(token)
       return jsonResponse(200, { ok: true }, {
         headers: { 'Set-Cookie': buildCookieHeader(SESSION_COOKIE, '', 0, secure) },
       })
     }
 
+    const checkinMatch = pathname.match(/^\/api\/shops\/([^/]+)\/checkin$/)
+    if (checkinMatch) {
+      const id = decodePath(checkinMatch[1])
+      if (id === null) throw apiError(400, 'bad_request', '无效的店铺编号')
+      const body = await readJsonBody(request, { optional: true })
+      const actor = await resolveFeedbackActor(request, body)
+      const result = await community.toggleShopCheckin({
+        userId: actor.userId,
+        guestHash: actor.guestHash,
+        shopId: id,
+      })
+      const extraHeaders = actor.issuedGuestCookie
+        ? { 'Set-Cookie': buildCookieHeader(GUEST_COOKIE, actor.issuedGuestCookie, GUEST_MAX_AGE_SECONDS, secure) }
+        : null
+      return jsonResponse(200, result, { headers: extraHeaders })
+    }
+
     const recVoteMatch = pathname.match(/^\/api\/recommendations\/([^/]+)\/vote$/)
     if (recVoteMatch) {
-      const user = await requireUser(request)
       const id = decodePath(recVoteMatch[1])
       if (id === null) throw apiError(400, 'bad_request', '无效的推荐编号')
       const body = await readJsonBody(request)
+      const actor = await resolveFeedbackActor(request, body)
       const result = await community.toggleRecommendationVote({
-        userId: user.id,
+        userId: actor.userId,
+        guestHash: actor.guestHash,
         recommendationId: id,
         value: body.value,
       })
-      return jsonResponse(200, result)
+      const extraHeaders = actor.issuedGuestCookie
+        ? { 'Set-Cookie': buildCookieHeader(GUEST_COOKIE, actor.issuedGuestCookie, GUEST_MAX_AGE_SECONDS, secure) }
+        : null
+      return jsonResponse(200, result, { headers: extraHeaders })
     }
 
     const reviewWithdrawMatch = pathname.match(/^\/api\/shops\/([^/]+)\/review\/withdraw$/)

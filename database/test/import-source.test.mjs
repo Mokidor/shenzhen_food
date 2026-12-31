@@ -26,7 +26,9 @@ function snapshotCommunity(dbPath) {
       sessions: db.prepare('SELECT * FROM sessions ORDER BY id').all(),
       submissions: db.prepare('SELECT * FROM submissions ORDER BY id').all(),
       recommendation_votes: db.prepare('SELECT * FROM recommendation_votes ORDER BY user_id, recommendation_id').all(),
+      guest_recommendation_votes: db.prepare('SELECT * FROM guest_recommendation_votes ORDER BY guest_hash, recommendation_id').all(),
       legacy_shop_votes: db.prepare('SELECT * FROM legacy_shop_votes ORDER BY user_id, shop_id').all(),
+      shop_checkins: db.prepare('SELECT * FROM shop_checkins ORDER BY actor_key, shop_id').all(),
       shop_reviews: db.prepare('SELECT * FROM shop_reviews ORDER BY id').all(),
       source_commenter_accounts: db.prepare('SELECT * FROM source_commenter_accounts ORDER BY normalized_name').all(),
       moderation_log: db.prepare('SELECT * FROM moderation_log ORDER BY id').all(),
@@ -39,7 +41,7 @@ function snapshotCommunity(dbPath) {
   }
 }
 
-test('fixture: source import preserves community/auth/review data, hides orphan shops, resurrects reappearing shops, deletes cleared app_meta, and keeps merged status', () => {
+test('fixture: source import preserves community/guest/auth/review data, hides orphan shops, resurrects reappearing shops, deletes cleared app_meta, and keeps merged status', () => {
   const dir = mkdtempSync(join(tmpdir(), 'szms-import-source-'))
   const dbPath = join(dir, 'runtime.sqlite')
   const modifiedSource = join(dir, 'sheet-data.json')
@@ -124,14 +126,23 @@ test('fixture: source import preserves community/auth/review data, hides orphan 
       store.close()
     }
 
+    // Seed guest_recommendation_votes, shop_checkins, custom runtime app_meta key, and admin-merged shop.
     const direct = new DatabaseSync(dbPath)
     direct.exec('PRAGMA foreign_keys = ON')
-    direct.prepare("INSERT INTO app_meta(key, value) VALUES ('custom_runtime_flag', 'keep')").run()
+    direct.prepare("INSERT INTO app_meta(key, value) VALUES ('last_sync_at', '2026-12-30T00:00:00.000Z')").run()
+    direct.prepare("INSERT INTO guest_recommendation_votes(guest_hash, recommendation_id, value) VALUES ('guest_hash_1', 'tFutian-2', 1)").run()
+    direct.prepare("INSERT INTO shop_checkins(actor_key, shop_id, user_id) VALUES ('guest:guest_hash_1', ?, NULL)").run(targetShopId)
     direct.prepare("UPDATE shops SET status = 'merged', merged_into = ? WHERE id = ?").run(targetShopId, mergedSourceShopId)
     direct.close()
 
     const beforeCommunity = snapshotCommunity(dbPath)
 
+    // Mutate snapshot:
+    // 1. Update recommender of tFutian-2;
+    // 2. Remove tFutian-3 (orphan shop -> hidden);
+    // 3. Remove tNanshan-2 (shop has user rec -> stays active & clears stale source term);
+    // 4. Clear summary_note in 数据总结 (must be deleted from app_meta while keeping last_sync_at);
+    // 5. Rename 宝安区 sheet.id (`tBaoan` -> `tBaoanV2`).
     const source = JSON.parse(readFileSync(fixturePath, 'utf8'))
     const futian = source.sheets.find((sheet) => sheet.name === '福田区')
     futian.rows[1][4] = { v: '推荐人甲V2' }
@@ -144,7 +155,7 @@ test('fixture: source import preserves community/auth/review data, hides orphan 
     writeFileSync(modifiedSource, JSON.stringify(source))
 
     const stats = importSourceDatabase({ sourcePath: modifiedSource, dbPath, backup: false })
-    assert.ok(stats.shops.hidden >= 1)
+    assert.ok(stats.shops.hidden >= 1, 'disappeared orphan source shop must be hidden')
     assert.deepEqual(snapshotCommunity(dbPath), beforeCommunity)
 
     const check = new DatabaseSync(dbPath, { readOnly: true })
@@ -153,8 +164,8 @@ test('fixture: source import preserves community/auth/review data, hides orphan 
       assert.equal(check.prepare("SELECT status FROM recommendations WHERE id = 'tFutian-3'").get().status, 'hidden')
       assert.equal(check.prepare('SELECT status FROM shops WHERE id = ?').get(removedShopId).status, 'hidden')
       assert.equal(check.prepare('SELECT status FROM shops WHERE id = ?').get(userKeptShopId).status, 'active')
-      assert.equal(check.prepare("SELECT value FROM app_meta WHERE key = 'summary_note'").get(), undefined)
-      assert.equal(check.prepare("SELECT value FROM app_meta WHERE key = 'custom_runtime_flag'").get().value, 'keep')
+      assert.equal(check.prepare("SELECT value FROM app_meta WHERE key = 'summary_note'").get(), undefined, 'cleared summary_note must be deleted')
+      assert.equal(check.prepare("SELECT value FROM app_meta WHERE key = 'last_sync_at'").get().value, '2026-12-30T00:00:00.000Z')
 
       const keptSearch = check.prepare('SELECT search_text FROM shops WHERE id = ?').get(userKeptShopId).search_text
       assert.ok(keptSearch.includes('保留用户专属菜yy'))
@@ -171,13 +182,14 @@ test('fixture: source import preserves community/auth/review data, hides orphan 
       check.close()
     }
 
-    // Reappearing hidden source shop resurrects to 'active'; merged stays 'merged'.
-    const revived = importSourceDatabase({ sourcePath: fixturePath, dbPath, backup: false })
-    assert.ok(revived.shops.resurrected >= 1)
+    // P1-2 verification: when removed row tFutian-3 REAPPEARS in source, its hidden shop MUST resurrect to 'active'!
+    const resurrectedStats = importSourceDatabase({ sourcePath: fixturePath, dbPath, backup: false })
+    assert.ok(resurrectedStats.shops.resurrected >= 1, 'reappearing hidden source shop must resurrect to active')
     const checkRevived = new DatabaseSync(dbPath, { readOnly: true })
     try {
       assert.equal(checkRevived.prepare('SELECT status FROM shops WHERE id = ?').get(removedShopId).status, 'active')
-      assert.equal(checkRevived.prepare('SELECT status FROM shops WHERE id = ?').get(mergedSourceShopId).status, 'merged')
+      assert.equal(checkRevived.prepare("SELECT status FROM recommendations WHERE id = 'tFutian-3'").get().status, 'published')
+      assert.equal(checkRevived.prepare('SELECT status FROM shops WHERE id = ?').get(mergedSourceShopId).status, 'merged', 'admin-merged shop must stay merged')
       assert.ok(checkRevived.prepare("SELECT value FROM app_meta WHERE key = 'summary_note'").get()?.value)
     } finally {
       checkRevived.close()
@@ -185,9 +197,12 @@ test('fixture: source import preserves community/auth/review data, hides orphan 
 
     const repo = createRepository(dbPath)
     try {
-      assert.ok(repo.listItems({ q: '用户专属推荐ZZ' }).items.some((item) => item.id === targetShopId))
-      assert.ok(repo.listItems({ q: '特别投稿昵称QQ' }).items.some((item) => item.id === targetShopId))
-      assert.ok(repo.listItems({ q: userShopName }).items.some((item) => item.name === userShopName))
+      const userRecSearch = repo.listItems({ q: '用户专属推荐ZZ' })
+      assert.ok(userRecSearch.items.some((item) => item.id === targetShopId))
+      const userRecommenderSearch = repo.listItems({ q: '特别投稿昵称QQ' })
+      assert.ok(userRecommenderSearch.items.some((item) => item.id === targetShopId))
+      const userShopSearch = repo.listItems({ q: userShopName })
+      assert.ok(userShopSearch.items.some((item) => item.name === userShopName))
       assert.ok(repo.listWarnings('用户避雷反馈').groups.length > 0)
     } finally {
       repo.close()
@@ -199,7 +214,7 @@ test('fixture: source import preserves community/auth/review data, hides orphan 
   }
 })
 
-test('fixture: importSourceDatabase enforces mass-hide guard and validates missing sourcePath before backup', () => {
+test('fixture: importSourceDatabase enforces mass-hide guard (aborts without backup unless force=true) and validates missing sourcePath', () => {
   const dir = mkdtempSync(join(tmpdir(), 'szms-import-guard-'))
   const dbPath = join(dir, 'runtime.sqlite')
   const backupDir = join(dir, 'backups')
@@ -212,6 +227,7 @@ test('fixture: importSourceDatabase enforces mass-hide guard and validates missi
     )
     assert.equal(existsSync(backupDir) ? readdirSync(backupDir).length : 0, 0)
 
+    // Remove > 50% of source recommendations (with custom small minHideThreshold=2 to test guard).
     const emptied = JSON.parse(readFileSync(fixturePath, 'utf8'))
     emptied.sheets.find((s) => s.name === '福田区').rows = [emptied.sheets.find((s) => s.name === '福田区').rows[0]]
     emptied.sheets.find((s) => s.name === '宝安区').rows = [emptied.sheets.find((s) => s.name === '宝安区').rows[0]]
@@ -221,7 +237,7 @@ test('fixture: importSourceDatabase enforces mass-hide guard and validates missi
       () => importSourceDatabase({ sourcePath: emptiedSource, dbPath, backup: true, backupDir, minHideThreshold: 2, maxHideRatio: 0.2 }),
       /大面积隐藏保护已中止同步/,
     )
-    assert.equal(existsSync(backupDir) ? readdirSync(backupDir).length : 0, 0)
+    assert.equal(existsSync(backupDir) ? readdirSync(backupDir).length : 0, 0, 'aborted mass-hide must not create backup')
 
     const forced = importSourceDatabase({ sourcePath: emptiedSource, dbPath, backup: false, force: true, minHideThreshold: 2, maxHideRatio: 0.2 })
     assert.equal(forced.recommendations.hidden, 5)

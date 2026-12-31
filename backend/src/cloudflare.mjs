@@ -1,25 +1,48 @@
 /**
- * Shared Cloudflare Workers & Pages Functions runtime adapter (23-table v2 schema).
+ * Shared Cloudflare Workers & Pages Functions runtime adapter.
  *
  * Uses zero node:* imports so it runs natively on Cloudflare's V8 isolate runtime
  * without requiring nodejs_compat.
  */
+import { randomBase64Url } from './crypto.mjs'
 import { createD1Adapter } from './db-adapter.mjs'
 import { createAsyncRepository } from './repository-core.mjs'
 import { createAsyncCommunityStore } from './community-core.mjs'
 import { createBaiduMapResolver } from './baidu-map.mjs'
 import { createWechatClient } from './wechat.mjs'
+import { createRateLimiter } from './rate-limit.mjs'
 import { createR2Backup } from './r2-backup.mjs'
 import {
   CSP,
+  DEFAULT_GUEST_MINT_LIMIT,
+  DEFAULT_GUEST_MINT_WINDOW_MS,
+  DEFAULT_GUEST_WRITE_LIMIT,
+  DEFAULT_GUEST_WRITE_WINDOW_MS,
   SECURITY_HEADERS,
   createFetchHandler,
   hasFileExtension,
   isBlockedStaticPath,
 } from './app.mjs'
 
-// Plain-data isolate-level cache (never stores in-flight Promises / I/O handles across requests).
+// Plain-data isolate-level caches (never store in-flight Promises / I/O handles across requests).
 const WORKER_MAP_MEMORY_CACHE = new Map()
+const WORKER_RATE_LIMITER = createRateLimiter()
+// Lazily initialized inside request handler (never at module top-level, complying with Workers V8 startup rules).
+let workerEphemeralGuestSecret = null
+let workerWarnedMissingGuestSecret = false
+
+function resolveWorkerGuestSecret(env, overrides) {
+  const explicit = overrides.guestSecret ?? env?.SZMS_GUEST_SECRET ?? ''
+  if (typeof explicit === 'string' && explicit.trim()) return explicit.trim()
+  if (!workerEphemeralGuestSecret) {
+    workerEphemeralGuestSecret = randomBase64Url(32)
+    if (!workerWarnedMissingGuestSecret) {
+      workerWarnedMissingGuestSecret = true
+      console.warn('[szms] WARNING: SZMS_GUEST_SECRET is not configured; using an ephemeral per-isolate random secret. Run `wrangler secret put SZMS_GUEST_SECRET` in production.')
+    }
+  }
+  return workerEphemeralGuestSecret
+}
 
 function parsePositiveInt(value, fallback) {
   if (value === undefined || value === null || value === '') return fallback
@@ -70,6 +93,13 @@ function buildAppFromEnv(env, overrides = {}) {
     fetchImpl: overrides.wechatFetchImpl ?? overrides.fetchImpl ?? globalThis.fetch,
   })
 
+  const guestRateLimits = overrides.guestRateLimits ?? {
+    mintLimit: parsePositiveInt(env?.SZMS_GUEST_MINT_LIMIT, DEFAULT_GUEST_MINT_LIMIT),
+    mintWindowMs: parsePositiveInt(env?.SZMS_GUEST_MINT_WINDOW_MS, DEFAULT_GUEST_MINT_WINDOW_MS),
+    writeLimit: parsePositiveInt(env?.SZMS_GUEST_WRITE_LIMIT, DEFAULT_GUEST_WRITE_LIMIT),
+    writeWindowMs: parsePositiveInt(env?.SZMS_GUEST_WRITE_WINDOW_MS, DEFAULT_GUEST_WRITE_WINDOW_MS),
+  }
+
   const app = createFetchHandler({
     repository,
     community,
@@ -79,6 +109,13 @@ function buildAppFromEnv(env, overrides = {}) {
     r2,
     backupAdapter: adapter,
     backupKeepDays,
+    guestSecret: resolveWorkerGuestSecret(env, overrides),
+    rateLimiter: overrides.rateLimiter ?? WORKER_RATE_LIMITER,
+    guestRateLimits,
+    trustCfHeaders: true,
+    trustForwardedFor: true,
+    turnstileSecretKey: overrides.turnstileSecretKey ?? env?.SZMS_TURNSTILE_SECRET_KEY ?? '',
+    turnstileFetchImpl: overrides.turnstileFetchImpl ?? overrides.fetchImpl ?? globalThis.fetch,
   })
 
   return { app, adapter, r2, backupKeepDays }

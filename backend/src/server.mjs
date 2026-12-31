@@ -1,7 +1,8 @@
 /**
  * Node HTTP server: serves the unified Fetch API app (`/api/*`, `/go/map/:id`)
  * plus static frontend files (with ETag / Last-Modified / 304), startup schema
- * validation, and scheduled local SQLite backups.
+ * validation, scheduled local SQLite backups, and optional scheduled Tencent Docs
+ * incremental auto-sync.
  * No framework or third-party runtime dependency is required.
  */
 import { createServer as createHttpServer } from 'node:http'
@@ -16,8 +17,13 @@ import { createAsyncRepository } from './repository-core.mjs'
 import { createAsyncCommunityStore } from './community-core.mjs'
 import { createBaiduMapResolver } from './baidu-map.mjs'
 import { createWechatClient } from './wechat.mjs'
+import { createRateLimiter } from './rate-limit.mjs'
 import {
   CSP,
+  DEFAULT_GUEST_MINT_LIMIT,
+  DEFAULT_GUEST_MINT_WINDOW_MS,
+  DEFAULT_GUEST_WRITE_LIMIT,
+  DEFAULT_GUEST_WRITE_WINDOW_MS,
   SECURITY_HEADERS,
   createFetchHandler,
   isBlockedStaticPath,
@@ -45,6 +51,8 @@ const REQUIRED_TABLES = [
   'reports',
   'recommendation_votes',
   'legacy_shop_votes',
+  'guest_recommendation_votes',
+  'shop_checkins',
   'shop_reviews',
   'source_commenter_accounts',
   'source_reviews',
@@ -58,6 +66,7 @@ const REQUIRED_TABLES = [
 const REQUIRED_SHOP_STATS_COLUMNS = [
   'site_like_count',
   'site_dislike_count',
+  'site_checkin_count',
   'legacy_like_count',
   'legacy_dislike_count',
 ]
@@ -117,6 +126,36 @@ function parseNodeRequestUrl(req) {
   }
 }
 
+function normalizeIp(raw) {
+  const ip = String(raw ?? '').trim().toLowerCase()
+  if (!ip) return ''
+  return ip.startsWith('::ffff:') ? ip.slice(7) : ip
+}
+
+function isTrustedProxyIp(ip) {
+  if (!ip) return false
+  if (ip === '::1' || ip === '127.0.0.1' || ip.startsWith('127.')) return true
+  if (ip.startsWith('10.') || ip.startsWith('192.168.')) return true
+  if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(ip)) return true
+  if (ip.startsWith('fc') || ip.startsWith('fd')) return true
+  return false
+}
+
+function resolveNodeClientIp(req, { trustCfHeaders = false } = {}) {
+  const remoteIp = normalizeIp(req.socket?.remoteAddress)
+  if (isTrustedProxyIp(remoteIp)) {
+    if (trustCfHeaders) {
+      const cfIp = String(req.headers['cf-connecting-ip'] ?? '').trim()
+      if (cfIp) return cfIp
+    }
+    const rawXff = req.headers['x-forwarded-for']
+    const xffText = Array.isArray(rawXff) ? rawXff.join(',') : String(rawXff ?? '')
+    const parts = xffText.split(',').map((part) => part.trim()).filter(Boolean)
+    if (parts.length > 0) return parts[parts.length - 1]
+  }
+  return remoteIp || 'unknown'
+}
+
 function toWebRequest(req, url) {
   const method = (req.method ?? 'GET').toUpperCase()
   const headers = new Headers()
@@ -162,7 +201,8 @@ async function writeWebResponse(res, response, headOnly = false) {
 }
 
 /**
- * Validate that the SQLite database matches the current 23-table v2 schema before serving requests.
+ * Validate that the SQLite database matches the current v2 schema before serving
+ * requests (prevents opaque runtime 500s on unmigrated VPS databases).
  */
 export function verifyDatabaseSchema(db, dbPath) {
   const existingObjects = new Set(
@@ -184,13 +224,37 @@ export function verifyDatabaseSchema(db, dbPath) {
     if (missingStatsCols.length > 0) details.push(`shop_stats 视图缺少列：${missingStatsCols.join(', ')}`)
     const error = new Error(
       `运行库 Schema 版本不兼容（${dbPath}）：${details.join('；')}。`
-      + '请先依次运行 `pnpm migrate:votes`、`pnpm migrate:reviews`、`pnpm migrate:wechat`、`pnpm migrate:source-reviews` 升级现有数据库后再启动服务；如果是全新空库请运行 `pnpm build:db`。',
+      + '请先运行 `pnpm migrate:all`（或依次运行 `pnpm migrate:votes`、`pnpm migrate:reviews`、`pnpm migrate:wechat`、`pnpm migrate:source-reviews`）升级现有数据库后再启动服务；如果是全新空库请运行 `pnpm build:db`。',
     )
     error.code = 'schema_outdated'
     throw error
   }
 }
 
+/**
+ * @param {{
+ *   dbPath?: string,
+ *   frontendDir?: string,
+ *   backupDir?: string,
+ *   backupIntervalMs?: number,
+ *   backupKeepDays?: number,
+ *   syncIntervalMs?: number,
+ *   syncDocId?: string,
+ *   syncCookie?: string,
+ *   syncFetchImpl?: typeof fetch,
+ *   syncBackupBeforeWrite?: boolean,
+ *   mapResolver?: Function,
+ *   wechatClient?: object,
+ *   publicOrigin?: string,
+ *   guestSecret?: string,
+ *   rateLimiter?: ReturnType<typeof createRateLimiter>,
+ *   guestRateLimits?: { mintLimit?: number, mintWindowMs?: number, writeLimit?: number, writeWindowMs?: number },
+ *   turnstileSecretKey?: string,
+ *   turnstileFetchImpl?: typeof fetch,
+ *   r2?: object | null,
+ * }} options
+ * @returns {import('node:http').Server}
+ */
 export function createServer(options = {}) {
   const dbPath = resolve(options.dbPath ?? process.env.SZMS_DB_PATH ?? DEFAULT_DB_PATH)
   const frontendDir = resolve(options.frontendDir ?? process.env.SZMS_FRONTEND_DIR ?? DEFAULT_FRONTEND_DIR)
@@ -234,7 +298,19 @@ export function createServer(options = {}) {
     },
   })
 
+  // Warm the small metadata/stats read caches on startup (same as upstream).
   Promise.all([repository.getMeta(), repository.getStats()]).catch(() => {})
+
+  let closed = false
+  const guestRateLimits = options.guestRateLimits ?? {
+    mintLimit: parseNonNegativeInt(process.env.SZMS_GUEST_MINT_LIMIT, DEFAULT_GUEST_MINT_LIMIT),
+    mintWindowMs: parseNonNegativeInt(process.env.SZMS_GUEST_MINT_WINDOW_MS, DEFAULT_GUEST_MINT_WINDOW_MS),
+    writeLimit: parseNonNegativeInt(process.env.SZMS_GUEST_WRITE_LIMIT, DEFAULT_GUEST_WRITE_LIMIT),
+    writeWindowMs: parseNonNegativeInt(process.env.SZMS_GUEST_WRITE_WINDOW_MS, DEFAULT_GUEST_WRITE_WINDOW_MS),
+  }
+
+  const trustCfHeaders = options.trustCfHeaders ?? String(process.env.SZMS_TRUST_CF_HEADERS ?? '0') === '1'
+  const requestClientIps = new WeakMap()
 
   const app = createFetchHandler({
     repository,
@@ -245,6 +321,13 @@ export function createServer(options = {}) {
     r2,
     backupAdapter: readAdapter,
     backupKeepDays,
+    guestSecret: options.guestSecret ?? process.env.SZMS_GUEST_SECRET ?? '',
+    rateLimiter: options.rateLimiter ?? createRateLimiter(),
+    guestRateLimits,
+    trustCfHeaders,
+    resolveClientIp: (request) => requestClientIps.get(request) ?? 'unknown',
+    turnstileSecretKey: options.turnstileSecretKey ?? process.env.SZMS_TURNSTILE_SECRET_KEY ?? '',
+    turnstileFetchImpl: options.turnstileFetchImpl ?? globalThis.fetch,
   })
 
   function sendText(res, status, text, headOnly = false) {
@@ -341,7 +424,6 @@ export function createServer(options = {}) {
     }
   }
 
-  let closed = false
   const server = createHttpServer(async (req, res) => {
     const method = (req.method ?? 'GET').toUpperCase()
     const headOnly = method === 'HEAD'
@@ -353,6 +435,7 @@ export function createServer(options = {}) {
       }
 
       const webRequest = toWebRequest(req, url)
+      requestClientIps.set(webRequest, resolveNodeClientIp(req, { trustCfHeaders }))
       const response = await app.fetch(webRequest)
       if (response) {
         await writeWebResponse(res, response, headOnly)

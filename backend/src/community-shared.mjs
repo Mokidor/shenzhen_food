@@ -336,3 +336,11 @@ export function submissionQuery(where = '') {
     ${where}
   `
 }
+
+export const SHOP_STATS_FOR_FEEDBACK_SQL = `
+  SELECT s.id, st.source_like_count, st.praise_count, st.criticism_count,
+         st.site_like_count, st.site_dislike_count, st.site_checkin_count
+  FROM shops s
+  JOIN shop_stats st ON st.shop_id = s.id
+  WHERE s.id = ?
+`

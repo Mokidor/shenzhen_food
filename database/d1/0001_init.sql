@@ -1,4 +1,4 @@
--- szms v2 Cloudflare D1 initial migration (23 tables + 2 views, 1:1 mirror of schema-v2.sql)
+-- szms v2 Cloudflare D1 initial migration (25 tables + 2 views, aligned with upstream d038e1e + guest recommendation votes + shop check-ins)
 -- Compatible with both `wrangler d1 migrations apply` and `wrangler d1 execute --file`.
 -- Note: Cloudflare D1 enforces foreign keys automatically for every query and runs
 -- migration files inside an implicit transaction, so PRAGMA foreign_keys and
@@ -249,6 +249,16 @@ CREATE TABLE IF NOT EXISTS recommendation_votes (
 CREATE INDEX IF NOT EXISTS idx_recommendation_votes_recommendation ON recommendation_votes(recommendation_id);
 CREATE INDEX IF NOT EXISTS idx_recommendation_votes_rec_value ON recommendation_votes(recommendation_id, value);
 
+CREATE TABLE IF NOT EXISTS guest_recommendation_votes (
+  guest_hash TEXT NOT NULL,
+  recommendation_id TEXT NOT NULL REFERENCES recommendations(id) ON DELETE CASCADE,
+  value INTEGER NOT NULL DEFAULT 1 CHECK (value IN (-1, 1)),
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (guest_hash, recommendation_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_guest_recommendation_votes_rec ON guest_recommendation_votes(recommendation_id, value);
+
 CREATE TABLE IF NOT EXISTS legacy_shop_votes (
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   shop_id TEXT NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
@@ -259,6 +269,19 @@ CREATE TABLE IF NOT EXISTS legacy_shop_votes (
 
 CREATE INDEX IF NOT EXISTS idx_legacy_shop_votes_shop ON legacy_shop_votes(shop_id);
 CREATE INDEX IF NOT EXISTS idx_legacy_shop_votes_shop_value ON legacy_shop_votes(shop_id, value);
+
+CREATE TABLE IF NOT EXISTS shop_checkins (
+  actor_key TEXT NOT NULL,
+  shop_id TEXT NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
+  user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (actor_key, shop_id),
+  CHECK ((user_id IS NOT NULL AND actor_key = 'user:' || user_id)
+      OR (user_id IS NULL AND SUBSTR(actor_key, 1, 6) = 'guest:' AND LENGTH(actor_key) > 6))
+);
+
+CREATE INDEX IF NOT EXISTS idx_shop_checkins_shop ON shop_checkins(shop_id);
+CREATE INDEX IF NOT EXISTS idx_shop_checkins_user ON shop_checkins(user_id);
 
 CREATE TABLE IF NOT EXISTS shop_reviews (
   id TEXT PRIMARY KEY,
@@ -383,17 +406,25 @@ SELECT
   (SELECT COUNT(*) FROM recommendation_votes rv
     JOIN recommendations r ON r.id = rv.recommendation_id
     WHERE r.shop_id = s.id AND r.status = 'published' AND rv.value = 1)
+  + (SELECT COUNT(*) FROM guest_recommendation_votes grv
+    JOIN recommendations r ON r.id = grv.recommendation_id
+    WHERE r.shop_id = s.id AND r.status = 'published' AND grv.value = 1)
   + (SELECT COUNT(*) FROM legacy_shop_votes lv
     WHERE lv.shop_id = s.id AND lv.value = 1) AS site_like_count,
   (SELECT COUNT(*) FROM recommendation_votes rv
     JOIN recommendations r ON r.id = rv.recommendation_id
     WHERE r.shop_id = s.id AND r.status = 'published' AND rv.value = -1)
+  + (SELECT COUNT(*) FROM guest_recommendation_votes grv
+    JOIN recommendations r ON r.id = grv.recommendation_id
+    WHERE r.shop_id = s.id AND r.status = 'published' AND grv.value = -1)
   + (SELECT COUNT(*) FROM legacy_shop_votes lv
     WHERE lv.shop_id = s.id AND lv.value = -1) AS site_dislike_count,
   (SELECT COUNT(*) FROM legacy_shop_votes lv
     WHERE lv.shop_id = s.id AND lv.value = 1) AS legacy_like_count,
   (SELECT COUNT(*) FROM legacy_shop_votes lv
     WHERE lv.shop_id = s.id AND lv.value = -1) AS legacy_dislike_count,
+  (SELECT COUNT(*) FROM shop_checkins sc
+    WHERE sc.shop_id = s.id) AS site_checkin_count,
   (SELECT COALESCE(SUM(r.source_likes_sheet + r.source_likes_log), 0)
     FROM recommendations r
     WHERE r.shop_id = s.id AND r.status = 'published') AS source_like_count,

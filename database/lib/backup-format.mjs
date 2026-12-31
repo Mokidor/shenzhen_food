@@ -1,6 +1,6 @@
 /**
  * Shared pure-Web-Standard logical backup format for Cloudflare D1 + R2 and
- * local SQLite offline export/restore (23 v2 operational tables).
+ * local SQLite offline export/restore (25 v2 operational tables).
  *
  * Zero `node:*` imports — safe to import from Cloudflare Workers, Pages
  * Functions, and Node.js 22.13+/24.
@@ -12,7 +12,7 @@ export const SCHEMA_VERSION = 2
 export const BACKUP_KEY_PREFIX = 'backups/'
 
 /**
- * All 23 v2 operational tables ordered for foreign-key-safe inserts.
+ * All 25 v2 operational tables ordered for foreign-key-safe inserts.
  * Note: `shops` contains a self-referential FK (`merged_into -> shops(id)`).
  * Restorers must insert `merged` shops in two passes (initially `status='hidden',
  * merged_into=NULL`, then UPDATE back to `status='merged', merged_into=...`).
@@ -36,20 +36,28 @@ export const TABLE_INSERT_ORDER = Object.freeze([
   'recommendations',
   'reports',
   'recommendation_votes',
+  'guest_recommendation_votes',
   'legacy_shop_votes',
+  'shop_checkins',
   'shop_reviews',
   'source_commenter_accounts',
   'source_reviews',
   'moderation_log',
 ])
 
-/** Foreign-key-safe deletion order (children before parents). */
+/**
+ * Foreign-key-safe deletion order (children before parents, honoring
+ * `ON DELETE RESTRICT` on `recommendations` and `reports`).
+ * Before deleting `shops`, clear `merged_into` on `status = 'merged'` rows.
+ */
 export const TABLE_DELETE_ORDER = Object.freeze([
   'moderation_log',
   'source_reviews',
   'source_commenter_accounts',
   'shop_reviews',
+  'shop_checkins',
   'legacy_shop_votes',
+  'guest_recommendation_votes',
   'recommendation_votes',
   'reports',
   'recommendations',
@@ -90,14 +98,16 @@ export const TABLE_ORDER_BY = Object.freeze({
   recommendations: 'id ASC',
   reports: 'id ASC',
   recommendation_votes: 'user_id ASC, recommendation_id ASC',
+  guest_recommendation_votes: 'guest_hash ASC, recommendation_id ASC',
   legacy_shop_votes: 'user_id ASC, shop_id ASC',
+  shop_checkins: 'actor_key ASC, shop_id ASC',
   shop_reviews: 'id ASC',
   source_commenter_accounts: 'normalized_name ASC',
   source_reviews: 'id ASC',
   moderation_log: 'id ASC',
 })
 
-/** Canonical column lists for each of the 23 v2 tables. */
+/** Canonical column lists for each of the 25 v2 tables. */
 export const TABLE_COLUMNS = Object.freeze({
   app_meta: Object.freeze(['key', 'value']),
   categories: Object.freeze(['key', 'label', 'description', 'sort_order']),
@@ -148,7 +158,9 @@ export const TABLE_COLUMNS = Object.freeze({
     'raw', 'status', 'created_at', 'updated_at', 'published_at',
   ]),
   recommendation_votes: Object.freeze(['user_id', 'recommendation_id', 'value', 'created_at']),
+  guest_recommendation_votes: Object.freeze(['guest_hash', 'recommendation_id', 'value', 'created_at']),
   legacy_shop_votes: Object.freeze(['user_id', 'shop_id', 'value', 'created_at']),
+  shop_checkins: Object.freeze(['actor_key', 'shop_id', 'user_id', 'created_at']),
   shop_reviews: Object.freeze([
     'id', 'shop_id', 'user_id', 'content', 'status', 'hidden_at',
     'hidden_by_user_id', 'created_at', 'updated_at',
@@ -185,17 +197,24 @@ function normalizeRow(table, row) {
   return normalized
 }
 
+/**
+ * Format an R2 object key for a logical JSON backup.
+ * Example: `backups/szms-20261230T063000123Z.json`
+ * @param {Date|string} [date]
+ */
 export function formatBackupKey(date = new Date()) {
   const iso = (date instanceof Date ? date : new Date(date)).toISOString()
   const stamp = iso.replace(/[-:.]/g, '')
   return `${BACKUP_KEY_PREFIX}szms-${stamp}.json`
 }
 
+/** Check whether an R2 key or filename matches a managed logical backup object. */
 export function isBackupKey(key) {
   const text = String(key ?? '')
   return /^backups\/szms-[0-9]{8}T[0-9]{6,9}Z(?:-[0-9]+)?\.json$/.test(text)
 }
 
+/** Build a normalized `tables` object with keys inserted strictly in `tableOrder`. */
 export function normalizeTables(tables, tableOrder = TABLE_INSERT_ORDER) {
   const ordered = {}
   for (const table of tableOrder) {
@@ -205,6 +224,7 @@ export function normalizeTables(tables, tableOrder = TABLE_INSERT_ORDER) {
   return ordered
 }
 
+/** Compute lowercase hex SHA-256 over canonical `JSON.stringify(orderedTables)`. */
 export async function computeTablesSha256(tables, tableOrder = TABLE_INSERT_ORDER) {
   const ordered = {}
   for (const table of tableOrder) {
@@ -217,6 +237,10 @@ export async function computeTablesSha256(tables, tableOrder = TABLE_INSERT_ORDE
   return toHex(digest)
 }
 
+/**
+ * Build a complete versioned logical backup payload with SHA-256 integrity metadata.
+ * @param {{ tables: Record<string, object[]>, source?: 'd1'|'sqlite', createdAt?: string, tableOrder?: readonly string[] }} input
+ */
 export async function buildBackupPayload({
   tables,
   source = 'd1',
@@ -246,6 +270,11 @@ export async function buildBackupPayload({
   }
 }
 
+/**
+ * Verify backup payload structure, table completeness, row counts, and SHA-256 digest.
+ * @param {any} payload
+ * @returns {Promise<{ ok: boolean, errors: string[], counts: Record<string, number>, tablesSha256: string | null }>}
+ */
 export async function verifyBackupPayload(payload) {
   const errors = []
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {

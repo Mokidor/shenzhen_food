@@ -105,9 +105,13 @@ test('display feedback merges source and site evaluations into 夯/拉 and deriv
     feedbackTotals({ praise: 16, criticism: 4, sourceLikes: 15, siteLikes: 9, siteDislikes: 2, likes: 24, checkins: 99 }),
     { positive: 40, negative: 6, checkins: 46 },
   )
+  assert.deepEqual(
+    feedbackTotals({ praise: 2, criticism: 1, sourceLikes: 3, siteLikes: 4, siteDislikes: 1, siteCheckins: 7 }),
+    { positive: 9, negative: 2, checkins: 18 },
+  )
   assert.deepEqual(feedbackTotals(null), { positive: 0, negative: 0, checkins: 0 })
   assert.deepEqual(
-    feedbackTotals({ praise: 'bad', siteLikes: 2 }),
+    feedbackTotals({ praise: 'bad', siteCheckins: Number.NaN, siteLikes: 2 }),
     { positive: 2, negative: 0, checkins: 2 },
   )
 })

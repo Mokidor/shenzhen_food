@@ -4,6 +4,9 @@
  */
 
 const ENCODER = new TextEncoder()
+const GUEST_ID_RE = /^[A-Za-z0-9_-]{32,64}$/
+const GUEST_SIG_RE = /^[A-Za-z0-9_-]{43}$/
+const hmacKeyCache = new Map()
 
 function bytesToHex(bytes) {
   let out = ''
@@ -19,6 +22,35 @@ function bytesToBase64Url(bytes) {
     binary += String.fromCharCode(bytes[i])
   }
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')
+}
+
+function base64UrlToBytes(text) {
+  const padded = String(text).replace(/-/g, '+').replace(/_/g, '/')
+    + '='.repeat((4 - (String(text).length % 4)) % 4)
+  const binary = atob(padded)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i)
+  }
+  return bytes
+}
+
+async function importHmacKey(secret) {
+  const keyText = String(secret)
+  const cached = hmacKeyCache.get(keyText)
+  if (cached) return cached
+  const key = await globalThis.crypto.subtle.importKey(
+    'raw',
+    ENCODER.encode(keyText),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign', 'verify'],
+  )
+  if (hmacKeyCache.size >= 16) {
+    hmacKeyCache.delete(hmacKeyCache.keys().next().value)
+  }
+  hmacKeyCache.set(keyText, key)
+  return key
 }
 
 /**
@@ -54,4 +86,65 @@ export function newSessionToken() {
 
 export function newId(prefix) {
   return `${prefix}-${globalThis.crypto.randomUUID()}`
+}
+
+/**
+ * Mint an HMAC-SHA256 signed guest identity token (`v1.<rawId>.<hmac>`).
+ * Only the SHA-256 hash of `rawId` is ever persisted to the database.
+ * @param {string} secret
+ */
+export async function mintSignedGuestToken(secret) {
+  const rawId = randomBase64Url(32)
+  const payload = `v1.${rawId}`
+  const key = await importHmacKey(secret)
+  const sig = new Uint8Array(await globalThis.crypto.subtle.sign('HMAC', key, ENCODER.encode(payload)))
+  const cookieValue = `${payload}.${bytesToBase64Url(sig)}`
+  const guestHash = await sha256Hex(rawId)
+  return { cookieValue, rawId, guestHash }
+}
+
+/**
+ * Verify an HMAC-SHA256 signed guest cookie value using Web Crypto constant-time verify.
+ * Forged, unsigned, or tampered values strictly return `{ valid: false }`.
+ * @param {string} cookieValue
+ * @param {string} secret
+ */
+export async function verifySignedGuestToken(cookieValue, secret) {
+  if (typeof cookieValue !== 'string' || !cookieValue || !secret) {
+    return { valid: false, rawId: null, guestHash: null }
+  }
+  const parts = cookieValue.split('.')
+  if (parts.length !== 3 || parts[0] !== 'v1') {
+    return { valid: false, rawId: null, guestHash: null }
+  }
+  const [, rawId, sigText] = parts
+  if (!GUEST_ID_RE.test(rawId) || !GUEST_SIG_RE.test(sigText)) {
+    return { valid: false, rawId: null, guestHash: null }
+  }
+  let sigBytes
+  try {
+    sigBytes = base64UrlToBytes(sigText)
+  } catch {
+    return { valid: false, rawId: null, guestHash: null }
+  }
+  if (sigBytes.byteLength !== 32) {
+    return { valid: false, rawId: null, guestHash: null }
+  }
+  // Reject non-canonical base64url strings whose trailing unused 2 padding bits were mutated.
+  if (bytesToBase64Url(sigBytes) !== sigText) {
+    return { valid: false, rawId: null, guestHash: null }
+  }
+  const key = await importHmacKey(secret)
+  const ok = await globalThis.crypto.subtle.verify(
+    'HMAC',
+    key,
+    sigBytes,
+    ENCODER.encode(`v1.${rawId}`),
+  )
+  if (!ok) return { valid: false, rawId: null, guestHash: null }
+  return {
+    valid: true,
+    rawId,
+    guestHash: await sha256Hex(rawId),
+  }
 }

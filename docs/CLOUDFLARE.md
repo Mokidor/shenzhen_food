@@ -26,11 +26,19 @@ Cloudflare Edge
         └── Pages Functions 入口：functions/api/[[path]].js 与 functions/go/map/[id].js
               │
               ▼ 共享核心 backend/src/cloudflare.mjs -> app.mjs / repository-core.mjs / community-core.mjs / wechat.mjs
-              ├── D1 绑定 env.DB（database/d1/0001_init.sql，23 张 v2 表 + 2 个视图）
+              ├── D1 绑定 env.DB（database/d1/0001_init.sql，25 张 v2 表 + 2 个视图）
               └── R2 绑定 env.R2（可选，私有桶，绝不开启公开访问）
-                    ├── backups/szms-<UTC>.json   23 表逻辑 JSON 备份（单批事务一致快照 + SHA-256）
+                    ├── backups/szms-<UTC>.json   25 表逻辑 JSON 备份（单批事务一致快照 + SHA-256）
                     └── map-cache/<sha256>.json   百度地图解析结果持久化缓存
 ```
+
+---
+
+## 游客免登录打卡与单推荐评价（防刷与安全说明）
+
+- 新增 `guest_recommendation_votes` 与 `shop_checkins` 表并更新 `shop_stats` 视图，允许匿名游客直接点击单条推荐「夯/拉」（`POST /api/recommendations/:id/vote`）与整店「去过打卡」（`POST /api/shops/:id/checkin`，登录用户同样可用；黑榜-only 返回 404；文字评价保持登录可用）。
+- **反馈口径**：单条推荐维持 `夯 = 原表点赞 + 原表夯 + 网站夯`、`拉 = 原表拉 + 网站拉`；整店汇总为 `打卡 = 夯 + 拉 + 网站打卡`。
+- **防刷与防伪造**：`szms_guest` HttpOnly Cookie 使用 Web Crypto HMAC-SHA256 签名并校验规范 Base64url 编码（数据库仅存 SHA-256 哈希；未配置 `SZMS_GUEST_SECRET` 时在请求内懒生成每进程/每 isolate 随机 32B 密钥）；内置每 IP 滑动窗口限流（超限返回 `429 rate_limited` + `Retry-After` 且 0 次 D1 写入）及可选服务端 Turnstile 校验（`SZMS_TURNSTILE_SECRET_KEY`）。生产建议配置强随机 Secret `SZMS_GUEST_SECRET` 并配合 Cloudflare WAF Rate Limiting。
 
 ---
 
@@ -40,7 +48,7 @@ Cloudflare Edge
 
 | 前缀 | 用途 | 写入方 | 清理策略 |
 | --- | --- | --- | --- |
-| `backups/` | D1 23 张表逻辑 JSON 备份（常规规模单次 `batch()` 事务一致快照，超大单表自动退回分页并在元数据 `consistency` 字段标明） | Worker Cron `0 3 * * *` / 管理员 `POST /api/admin/backups` | 超过 `SZMS_BACKUP_KEEP_DAYS`（默认 30 天）自动清理 |
+| `backups/` | D1 25 张表逻辑 JSON 备份（常规规模单次 `batch()` 事务一致快照，超大单表自动退回分页并在元数据 `consistency` 字段标明） | Worker Cron `0 3 * * *` / 管理员 `POST /api/admin/backups` | 超过 `SZMS_BACKUP_KEEP_DAYS`（默认 30 天）自动清理 |
 | `map-cache/` | `/go/map/:id` 百度移动搜索首条解析坐标（BD09MC） | Worker / Pages Function（经 `ctx.waitUntil` 异步写入） | 读取时按 `expiresAt`（默认 30 天）判定过期 |
 
 ---
@@ -56,10 +64,23 @@ wrangler r2 bucket create szms-r2   # 可选；未开通 R2 时可跳过并移�
 
 将输出的 `database_id` 填入项目根目录 [wrangler.jsonc](../wrangler.jsonc) 的 `d1_databases[0].database_id`。
 
-### 2. 应用 D1 Schema 迁移
+### 2. 配置生产 Secret（强烈建议）
 
 ```bash
+wrangler secret put SZMS_GUEST_SECRET
+# 可选：wrangler secret put SZMS_TURNSTILE_SECRET_KEY
+```
+
+### 3. 应用 D1 Schema 迁移（或升级已有旧库）
+
+```bash
+# 全新 D1 库
 wrangler d1 migrations apply szms-db --remote
+
+# 已有旧库无损升级至 25 表（保留全部既有账号与数据）
+pnpm d1:upgrade -- --out /tmp/d1-upgrade.sql
+wrangler d1 execute szms-db --remote --file=/tmp/d1-upgrade.sql
+rm -f /tmp/d1-upgrade.sql
 ```
 
 ### 3. 首次同步腾讯文档到 D1

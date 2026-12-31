@@ -15,6 +15,7 @@
     "create:user": "node database/scripts/create-user.mjs",
     "backup:db": "node database/scripts/backup-db.mjs",
     "sync:db": "node database/scripts/import-source.mjs",
+    "migrate:all": "node database/scripts/migrate-all.mjs",
     "migrate:votes": "node database/scripts/migrate-votes.mjs",
     "migrate:reviews": "node database/scripts/migrate-reviews.mjs",
     "migrate:wechat": "node database/scripts/migrate-wechat.mjs",
@@ -22,7 +23,8 @@
     "approve:commenters": "node database/scripts/approve-source-commenters.mjs",
     "d1:export": "node database/scripts/export-d1.mjs",
     "d1:create-user": "node database/scripts/d1-create-user.mjs",
-    "d1:backup": "node database/scripts/d1-backup.mjs"
+    "d1:backup": "node database/scripts/d1-backup.mjs",
+    "d1:upgrade": "node database/scripts/d1-upgrade-sql.mjs"
   },
   "engines": {
     "node": ">=22.13"

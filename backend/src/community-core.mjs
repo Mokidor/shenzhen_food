@@ -1,6 +1,6 @@
 /**
  * Async community/auth/feedback/reviews/WeChat store operating on any DbAdapter
- * (Cloudflare D1 or Node SQLite) over the 23-table v2 schema.
+ * (Cloudflare D1 or Node SQLite).
  *
  * Uses Web Crypto (zero node:crypto) and D1-compatible atomic adapter.batch()
  * statements (zero BEGIN IMMEDIATE / COMMIT / ROLLBACK / PRAGMA).
@@ -10,6 +10,7 @@ import {
   LIST_USERS_SQL,
   ROLES,
   SESSION_DAYS,
+  SHOP_STATS_FOR_FEEDBACK_SQL,
   WECHAT_CHANNELS,
   cleanText,
   feedbackCountForRecommendation,
@@ -474,6 +475,11 @@ export function createAsyncCommunityStore(adapter) {
     return rows.map(submissionFromRow)
   }
 
+  /**
+   * Upstream d038e1e rule: BOTH reviewers and admins can review any pending
+   * submission (including their own). Uses atomic D1 batch() conditional claim
+   * to prevent double-approval races.
+   */
   async function reviewSubmission({ submissionId, reviewerUserId, decision, note = '' }) {
     const reviewer = await requireActiveUser(reviewerUserId)
     if (reviewer.role !== 'reviewer' && reviewer.role !== 'admin') {
@@ -893,6 +899,10 @@ export function createAsyncCommunityStore(adapter) {
     throwFail(400, 'invalid_kind', '未知的投稿类型')
   }
 
+  // -------------------------------------------------------------------------
+  // Shop text reviews (logged-in users) & admin visibility moderation
+  // -------------------------------------------------------------------------
+
   async function findReviewWithUser(reviewId) {
     const row = await adapter.first(`
       SELECT r.*, u.display_name AS user_name
@@ -1018,6 +1028,10 @@ export function createAsyncCommunityStore(adapter) {
     }
     return findReviewWithUser(reviewId)
   }
+
+  // -------------------------------------------------------------------------
+  // WeChat dual-channel OAuth (pure Web Standard + D1 batch)
+  // -------------------------------------------------------------------------
 
   async function resolveInviteCode(codeInput) {
     const invite = await activeInviteByCode(codeInput)
@@ -1290,8 +1304,24 @@ export function createAsyncCommunityStore(adapter) {
     return buildSessionUser(activeUser)
   }
 
-  async function toggleRecommendationVote({ userId, recommendationId, value }) {
-    await requireActiveUser(userId)
+  // -------------------------------------------------------------------------
+  // Per-recommendation 夯/拉 voting & shop check-in (logged-in users + guests)
+  // -------------------------------------------------------------------------
+
+  async function resolveInteractionActor({ userId = null, guestHash = null }) {
+    if (userId) {
+      await requireActiveUser(userId)
+      return { kind: 'user', userId, guestHash: null, actorKey: `user:${userId}` }
+    }
+    if (typeof guestHash === 'string' && guestHash.trim()) {
+      const normalized = guestHash.trim()
+      return { kind: 'guest', userId: null, guestHash: normalized, actorKey: `guest:${normalized}` }
+    }
+    throwFail(401, 'unauthenticated', '请先登录')
+  }
+
+  async function toggleRecommendationVote({ userId = null, guestHash = null, recommendationId, value }) {
+    const actor = await resolveInteractionActor({ userId, guestHash })
     const vote = parseVoteValue(value)
     if (!Number.isFinite(vote)) throwFail(400, 'bad_request', '评价只能是夯或拉')
 
@@ -1304,39 +1334,75 @@ export function createAsyncCommunityStore(adapter) {
     `, [recId])
     if (!target) throwFail(404, 'not_found', '找不到这条推荐，或它已下架')
 
-    const existing = await adapter.first(
-      'SELECT value FROM recommendation_votes WHERE user_id = ? AND recommendation_id = ?',
-      [userId, target.id],
-    )
+    const existing = actor.kind === 'user'
+      ? await adapter.first(
+          'SELECT value FROM recommendation_votes WHERE user_id = ? AND recommendation_id = ?',
+          [actor.userId, target.id],
+        )
+      : await adapter.first(
+          'SELECT value FROM guest_recommendation_votes WHERE guest_hash = ? AND recommendation_id = ?',
+          [actor.guestHash, target.id],
+        )
 
     const now = nowIso()
-    const writeStmt = existing?.value === vote
+    let writeStmt
+    if (existing?.value === vote) {
+      writeStmt = actor.kind === 'user'
+        ? {
+            sql: 'DELETE FROM recommendation_votes WHERE user_id = ? AND recommendation_id = ? AND value = ?',
+            params: [actor.userId, target.id, vote],
+            mode: 'run',
+          }
+        : {
+            sql: 'DELETE FROM guest_recommendation_votes WHERE guest_hash = ? AND recommendation_id = ? AND value = ?',
+            params: [actor.guestHash, target.id, vote],
+            mode: 'run',
+          }
+    } else if (actor.kind === 'user') {
+      writeStmt = {
+        sql: `
+          INSERT INTO recommendation_votes(user_id, recommendation_id, value, created_at)
+          SELECT ?, ?, ?, ?
+          WHERE EXISTS (
+            SELECT 1 FROM recommendations r JOIN shops s ON s.id = r.shop_id
+            WHERE r.id = ? AND r.status = 'published' AND s.status = 'active'
+          )
+          ON CONFLICT(user_id, recommendation_id) DO UPDATE SET value = excluded.value, created_at = excluded.created_at
+        `,
+        params: [actor.userId, target.id, vote, now, target.id],
+        mode: 'run',
+      }
+    } else {
+      writeStmt = {
+        sql: `
+          INSERT INTO guest_recommendation_votes(guest_hash, recommendation_id, value, created_at)
+          SELECT ?, ?, ?, ?
+          WHERE EXISTS (
+            SELECT 1 FROM recommendations r JOIN shops s ON s.id = r.shop_id
+            WHERE r.id = ? AND r.status = 'published' AND s.status = 'active'
+          )
+          ON CONFLICT(guest_hash, recommendation_id) DO UPDATE SET value = excluded.value, created_at = excluded.created_at
+        `,
+        params: [actor.guestHash, target.id, vote, now, target.id],
+        mode: 'run',
+      }
+    }
+
+    const readVoteStmt = actor.kind === 'user'
       ? {
-          sql: 'DELETE FROM recommendation_votes WHERE user_id = ? AND recommendation_id = ? AND value = ?',
-          params: [userId, target.id, vote],
-          mode: 'run',
+          sql: 'SELECT value FROM recommendation_votes WHERE user_id = ? AND recommendation_id = ?',
+          params: [actor.userId, target.id],
+          mode: 'all',
         }
       : {
-          sql: `
-            INSERT INTO recommendation_votes(user_id, recommendation_id, value, created_at)
-            SELECT ?, ?, ?, ?
-            WHERE EXISTS (
-              SELECT 1 FROM recommendations r JOIN shops s ON s.id = r.shop_id
-              WHERE r.id = ? AND r.status = 'published' AND s.status = 'active'
-            )
-            ON CONFLICT(user_id, recommendation_id) DO UPDATE SET value = excluded.value, created_at = excluded.created_at
-          `,
-          params: [userId, target.id, vote, now, target.id],
-          mode: 'run',
+          sql: 'SELECT value FROM guest_recommendation_votes WHERE guest_hash = ? AND recommendation_id = ?',
+          params: [actor.guestHash, target.id],
+          mode: 'all',
         }
 
-    const [, voteAfterBatch, countsBatch, shopStatsBatch] = await adapter.batch([
+    const [, voteAfterBatch, userCountsBatch, guestCountsBatch, checkinBatch, shopStatsBatch] = await adapter.batch([
       writeStmt,
-      {
-        sql: 'SELECT value FROM recommendation_votes WHERE user_id = ? AND recommendation_id = ?',
-        params: [userId, target.id],
-        mode: 'all',
-      },
+      readVoteStmt,
       {
         sql: `
           SELECT
@@ -1350,7 +1416,23 @@ export function createAsyncCommunityStore(adapter) {
       },
       {
         sql: `
-          SELECT st.site_like_count, st.site_dislike_count
+          SELECT
+            COALESCE(SUM(CASE WHEN value = 1 THEN 1 ELSE 0 END), 0) AS likes,
+            COALESCE(SUM(CASE WHEN value = -1 THEN 1 ELSE 0 END), 0) AS dislikes
+          FROM guest_recommendation_votes
+          WHERE recommendation_id = ?
+        `,
+        params: [target.id],
+        mode: 'all',
+      },
+      {
+        sql: 'SELECT 1 AS checked FROM shop_checkins WHERE actor_key = ? AND shop_id = ?',
+        params: [actor.actorKey, target.shop_id],
+        mode: 'all',
+      },
+      {
+        sql: `
+          SELECT st.site_like_count, st.site_dislike_count, st.site_checkin_count
           FROM shops s
           JOIN shop_stats st ON st.shop_id = s.id
           WHERE s.id = ? AND s.status = 'active'
@@ -1363,6 +1445,8 @@ export function createAsyncCommunityStore(adapter) {
     const shopCounts = shopStatsBatch.results[0]
     if (!shopCounts) throwFail(404, 'not_found', '找不到这条推荐，或它已下架')
     const nextValue = voteAfterBatch.results[0]?.value ?? 0
+    const recLikes = Number(userCountsBatch.results[0]?.likes ?? 0) + Number(guestCountsBatch.results[0]?.likes ?? 0)
+    const recDislikes = Number(userCountsBatch.results[0]?.dislikes ?? 0) + Number(guestCountsBatch.results[0]?.dislikes ?? 0)
 
     return {
       recommendationId: target.id,
@@ -1370,10 +1454,69 @@ export function createAsyncCommunityStore(adapter) {
       value: nextValue,
       liked: nextValue === 1,
       disliked: nextValue === -1,
-      siteLikes: Number(countsBatch.results[0]?.likes ?? 0),
-      siteDislikes: Number(countsBatch.results[0]?.dislikes ?? 0),
+      siteLikes: recLikes,
+      siteDislikes: recDislikes,
       shopSiteLikes: shopCounts.site_like_count ?? 0,
       shopSiteDislikes: shopCounts.site_dislike_count ?? 0,
+      shopSiteCheckins: shopCounts.site_checkin_count ?? 0,
+      checkedIn: checkinBatch.results.length > 0,
+    }
+  }
+
+  async function toggleShopCheckin({ userId = null, guestHash = null, shopId }) {
+    const actor = await resolveInteractionActor({ userId, guestHash })
+    const shop = await adapter.first(`
+      SELECT s.id
+      FROM shops s
+      JOIN shop_stats st ON st.shop_id = s.id
+      WHERE s.id = ? AND s.status = 'active' AND st.recommendation_count > 0
+    `, [shopId])
+    if (!shop) throwFail(404, 'not_found', '找不到这家店铺，或这家店铺没有打卡入口')
+
+    const existing = await adapter.first(
+      'SELECT 1 AS checked FROM shop_checkins WHERE actor_key = ? AND shop_id = ?',
+      [actor.actorKey, shopId],
+    )
+    const now = nowIso()
+
+    const writeStmt = existing
+      ? {
+          sql: 'DELETE FROM shop_checkins WHERE actor_key = ? AND shop_id = ?',
+          params: [actor.actorKey, shopId],
+          mode: 'run',
+        }
+      : {
+          sql: `
+            INSERT INTO shop_checkins(actor_key, shop_id, user_id, created_at)
+            SELECT ?, ?, ?, ?
+            WHERE EXISTS (
+              SELECT 1 FROM shops s JOIN shop_stats st ON st.shop_id = s.id
+              WHERE s.id = ? AND s.status = 'active' AND st.recommendation_count > 0
+            )
+            ON CONFLICT(actor_key, shop_id) DO NOTHING
+          `,
+          params: [actor.actorKey, shopId, actor.userId, now, shopId],
+          mode: 'run',
+        }
+
+    const [, checkinAfterBatch, statsBatch] = await adapter.batch([
+      writeStmt,
+      { sql: 'SELECT 1 AS checked FROM shop_checkins WHERE actor_key = ? AND shop_id = ?', params: [actor.actorKey, shopId], mode: 'all' },
+      { sql: `${SHOP_STATS_FOR_FEEDBACK_SQL} AND s.status = 'active' AND st.recommendation_count > 0`, params: [shopId], mode: 'all' },
+    ])
+
+    const after = statsBatch.results[0]
+    if (!after) throwFail(404, 'not_found', '找不到这家店铺，或这家店铺没有打卡入口')
+
+    return {
+      shopId: after.id,
+      checkedIn: checkinAfterBatch.results.length > 0,
+      siteCheckins: after.site_checkin_count ?? 0,
+      siteLikes: after.site_like_count ?? 0,
+      siteDislikes: after.site_dislike_count ?? 0,
+      sourceLikes: after.source_like_count ?? 0,
+      praise: after.praise_count ?? 0,
+      criticism: after.criticism_count ?? 0,
     }
   }
 
@@ -1389,6 +1532,7 @@ export function createAsyncCommunityStore(adapter) {
     listSubmissions,
     reviewSubmission,
     toggleRecommendationVote,
+    toggleShopCheckin,
     saveShopReview,
     withdrawShopReview,
     listAdminReviews,

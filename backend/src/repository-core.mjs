@@ -1,9 +1,10 @@
 /**
- * Async read-only repository operating on any DbAdapter (Cloudflare D1 or Node SQLite)
- * over the upstream 23-table v2 schema. Zero node:* imports.
+ * Async read-only repository operating on any DbAdapter (Cloudflare D1 or Node SQLite).
+ * Zero node:* imports — safe for Cloudflare Workers and Pages Functions.
  *
- * Uses PRAGMA data_version read caching on Node SQLite (`adapter.dataVersion` present),
- * and direct execution without PRAGMA on Cloudflare D1.
+ * When backed by Node SQLite (`adapter.dataVersion` present), uses upstream's
+ * PRAGMA data_version read cache with automatic invalidation on any DB write.
+ * On Cloudflare D1 (`adapter.dataVersion === null`), executes directly without PRAGMA.
  */
 import {
   BASE_CTE,
@@ -33,6 +34,7 @@ import {
   groupWarnings,
   matchRecommendations,
   normalizeQuery,
+  normalizeViewer,
   toRecommendation,
   toRecommendationBrief,
   toSummary,
@@ -60,6 +62,7 @@ export function createAsyncRepository(adapter) {
     const cached = readCache.get(key)
     if (cached !== undefined) return cached
     const value = await compute()
+    // Re-check version before caching so a concurrent write mid-await never poisons cache.
     if (adapter.dataVersion() === version) {
       if (readCache.size >= MAX_READ_CACHE) {
         readCache.delete(readCache.keys().next().value)
@@ -105,51 +108,99 @@ export function createAsyncRepository(adapter) {
     const uniqueIds = [...new Set(shopIds.filter(Boolean))]
     if (uniqueIds.length === 0) return result
 
-    const statements = chunkArray(uniqueIds, QUERY_CHUNK_SIZE).map((chunk) => ({
-      sql: `
-        SELECT rv.recommendation_id,
-               SUM(CASE WHEN rv.value = 1 THEN 1 ELSE 0 END) AS likes,
-               SUM(CASE WHEN rv.value = -1 THEN 1 ELSE 0 END) AS dislikes
-        FROM recommendation_votes rv
-        JOIN recommendations r ON r.id = rv.recommendation_id
-        WHERE r.status = 'published' AND r.shop_id IN (${chunk.map(() => '?').join(',')})
-        GROUP BY rv.recommendation_id
-      `,
-      params: chunk,
-      mode: 'all',
-    }))
+    const statements = []
+    for (const chunk of chunkArray(uniqueIds, QUERY_CHUNK_SIZE)) {
+      const placeholders = chunk.map(() => '?').join(',')
+      statements.push(
+        {
+          sql: `
+            SELECT rv.recommendation_id,
+                   SUM(CASE WHEN rv.value = 1 THEN 1 ELSE 0 END) AS likes,
+                   SUM(CASE WHEN rv.value = -1 THEN 1 ELSE 0 END) AS dislikes
+            FROM recommendation_votes rv
+            JOIN recommendations r ON r.id = rv.recommendation_id
+            WHERE r.status = 'published' AND r.shop_id IN (${placeholders})
+            GROUP BY rv.recommendation_id
+          `,
+          params: chunk,
+          mode: 'all',
+        },
+        {
+          sql: `
+            SELECT gv.recommendation_id,
+                   SUM(CASE WHEN gv.value = 1 THEN 1 ELSE 0 END) AS likes,
+                   SUM(CASE WHEN gv.value = -1 THEN 1 ELSE 0 END) AS dislikes
+            FROM guest_recommendation_votes gv
+            JOIN recommendations r ON r.id = gv.recommendation_id
+            WHERE r.status = 'published' AND r.shop_id IN (${placeholders})
+            GROUP BY gv.recommendation_id
+          `,
+          params: chunk,
+          mode: 'all',
+        },
+      )
+    }
 
     const batchResults = await adapter.batch(statements)
     for (const part of batchResults) {
       for (const row of part.results) {
-        result.set(row.recommendation_id, {
-          likes: Number(row.likes ?? 0),
-          dislikes: Number(row.dislikes ?? 0),
-        })
+        const entry = result.get(row.recommendation_id) ?? { likes: 0, dislikes: 0 }
+        entry.likes += Number(row.likes ?? 0)
+        entry.dislikes += Number(row.dislikes ?? 0)
+        result.set(row.recommendation_id, entry)
       }
     }
     return result
   }
 
-  async function viewerRecommendationVotes(viewerId, shopId) {
+  async function viewerCheckinSet(viewerInput, shopIds) {
+    const checked = new Set()
+    const viewer = normalizeViewer(viewerInput)
+    const uniqueIds = [...new Set(shopIds.filter(Boolean))]
+    if (!viewer.actorKey || uniqueIds.length === 0) return checked
+
+    const statements = chunkArray(uniqueIds, QUERY_CHUNK_SIZE).map((chunk) => ({
+      sql: `SELECT shop_id FROM shop_checkins WHERE actor_key = ? AND shop_id IN (${chunk.map(() => '?').join(',')})`,
+      params: [viewer.actorKey, ...chunk],
+      mode: 'all',
+    }))
+    const batchResults = await adapter.batch(statements)
+    for (const part of batchResults) {
+      for (const row of part.results) checked.add(row.shop_id)
+    }
+    return checked
+  }
+
+  async function viewerRecommendationVotes(viewerInput, shopId) {
     const votes = new Map()
-    if (!viewerId) return votes
-    const rows = await adapter.all(`
-      SELECT rv.recommendation_id, rv.value
-      FROM recommendation_votes rv
-      JOIN recommendations r ON r.id = rv.recommendation_id
-      WHERE rv.user_id = ? AND r.shop_id = ? AND r.status = 'published'
-    `, [viewerId, shopId])
+    const viewer = normalizeViewer(viewerInput)
+    if (!viewer.actorKey) return votes
+
+    const rows = viewer.userId
+      ? await adapter.all(`
+          SELECT rv.recommendation_id, rv.value
+          FROM recommendation_votes rv
+          JOIN recommendations r ON r.id = rv.recommendation_id
+          WHERE rv.user_id = ? AND r.shop_id = ? AND r.status = 'published'
+        `, [viewer.userId, shopId])
+      : await adapter.all(`
+          SELECT gv.recommendation_id, gv.value
+          FROM guest_recommendation_votes gv
+          JOIN recommendations r ON r.id = gv.recommendation_id
+          WHERE gv.guest_hash = ? AND r.shop_id = ? AND r.status = 'published'
+        `, [viewer.guestHash, shopId])
+
     for (const row of rows) votes.set(row.recommendation_id, row.value)
     return votes
   }
 
-  async function listItems(params = {}, viewerId = null) {
-    const cacheKey = `items:${viewerId ?? ''}:${JSON.stringify(params ?? {})}`
-    return cachedRead(cacheKey, () => listItemsUncached(params))
+  async function listItems(params = {}, viewerInput = null) {
+    const viewer = normalizeViewer(viewerInput)
+    const cacheKey = `items:${viewer.actorKey ?? ''}:${JSON.stringify(params ?? {})}`
+    return cachedRead(cacheKey, () => listItemsUncached(params, viewer))
   }
 
-  async function listItemsUncached(params = {}) {
+  async function listItemsUncached(params = {}, viewer = { userId: null, guestHash: null, actorKey: null }) {
     const { q, where, values, sort, pageSize, requestedPage } = buildListItemsQuery(params)
     const totalRow = await adapter.first(`${COUNT_BASE_CTE} SELECT COUNT(*) AS n FROM base ${where}`, values)
     const total = Number(totalRow?.n ?? 0)
@@ -166,9 +217,10 @@ export function createAsyncRepository(adapter) {
     `, [...values, pageSize, offset])
 
     const shopIds = rows.map((row) => row.shop_id)
-    const [recsByShop, recVotes] = await Promise.all([
+    const [recsByShop, recVotes, checkedShops] = await Promise.all([
       recommendationsByShop(shopIds),
       recommendationVoteCountMap(shopIds),
+      viewerCheckinSet(viewer, shopIds),
     ])
 
     return {
@@ -176,6 +228,7 @@ export function createAsyncRepository(adapter) {
         const recs = recsByShop.get(row.shop_id) ?? []
         const matches = q ? matchRecommendations(recs, q, row) : []
         return toSummary(row, {
+          checkedIn: checkedShops.has(row.shop_id),
           recommendations: recs.map((rec) => toRecommendationBrief(rec, {
             siteLikes: recVotes.get(rec.id)?.likes ?? 0,
             siteDislikes: recVotes.get(rec.id)?.dislikes ?? 0,
@@ -229,12 +282,13 @@ export function createAsyncRepository(adapter) {
     })
   }
 
-  async function getItem(id, viewerId = null) {
-    const cacheKey = `item:${id}:${viewerId ?? ''}`
-    return cachedRead(cacheKey, () => getItemUncached(id, viewerId))
+  async function getItem(id, viewerInput = null) {
+    const viewer = normalizeViewer(viewerInput)
+    const cacheKey = `item:${id}:${viewer.actorKey ?? ''}`
+    return cachedRead(cacheKey, () => getItemUncached(id, viewer))
   }
 
-  async function getItemUncached(id, viewerId = null) {
+  async function getItemUncached(id, viewer = { userId: null, guestHash: null, actorKey: null }) {
     const byRecommendation = await adapter.first(
       "SELECT shop_id FROM recommendations WHERE id = ? AND status = 'published'",
       [id],
@@ -300,14 +354,14 @@ export function createAsyncRepository(adapter) {
       },
     ]
 
-    if (viewerId) {
+    if (viewer.userId) {
       detailStatements.push({
         sql: `
           SELECT id, content, status, created_at, updated_at
           FROM shop_reviews
           WHERE shop_id = ? AND user_id = ?
         `,
-        params: [shopId, viewerId],
+        params: [shopId, viewer.userId],
         mode: 'all',
       })
     }
@@ -320,7 +374,7 @@ export function createAsyncRepository(adapter) {
     const reportRows = detailResults[2].results
     const reviewRows = detailResults[3].results
     const sourceReviewRows = detailResults[4].results
-    const myReviewRow = viewerId ? (detailResults[5]?.results[0] ?? null) : null
+    const myReviewRow = viewer.userId ? (detailResults[5]?.results[0] ?? null) : null
 
     const relatedConditions = ['shop_id <> ?', 'category = ?']
     const relatedValues = [shopId, row.category]
@@ -338,8 +392,10 @@ export function createAsyncRepository(adapter) {
         LIMIT 4
       `, relatedValues),
       recommendationVoteCountMap([shopId]),
-      viewerRecommendationVotes(viewerId, shopId),
+      viewerRecommendationVotes(viewer, shopId),
     ])
+
+    const checkedShops = await viewerCheckinSet(viewer, [shopId, ...relatedRows.map((r) => r.shop_id)])
 
     const recommendations = recRows.map((rec) => toRecommendation(rec, {
       siteLikes: recVotes.get(rec.id)?.likes ?? 0,
@@ -347,7 +403,7 @@ export function createAsyncRepository(adapter) {
       myVote: viewerVotes.get(rec.id) ?? 0,
     }))
 
-    const summary = toSummary(row)
+    const summary = toSummary(row, { checkedIn: checkedShops.has(shopId) })
     const primary = recommendations[0] ?? null
     const item = {
       ...summary,
@@ -393,7 +449,9 @@ export function createAsyncRepository(adapter) {
       item,
       warnings: reportRows.map(toWarningReport),
       recommendations,
-      related: relatedRows.map((relatedRow) => toSummary(relatedRow)),
+      related: relatedRows.map((relatedRow) => toSummary(relatedRow, {
+        checkedIn: checkedShops.has(relatedRow.shop_id),
+      })),
       reviews,
       myReview,
       sourceReviews,
