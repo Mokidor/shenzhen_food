@@ -17,6 +17,11 @@
   background: color-mix(in srgb, var(--ui-text) 6%, transparent);
 }
 
+.account-link.is-active {
+  color: var(--ui-brand);
+  background: color-mix(in srgb, var(--ui-brand) 10%, transparent);
+}
+
 .account-link.is-authenticated {
   color: var(--ui-text);
 }

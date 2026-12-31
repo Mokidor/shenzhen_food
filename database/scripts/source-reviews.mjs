@@ -53,7 +53,7 @@ function sourceSheetIndex(sourcePath) {
   const data = JSON.parse(readFileSync(sourcePath, 'utf8'))
   const index = new Map()
   for (const sheet of data.sheets ?? []) {
-    const rows = sheet.rows ?? []
+    const rows = Array.isArray(sheet?.rows) ? sheet.rows : []
     const headerRow = rows.findIndex((row) => (row ?? []).some((cell) => {
       const text = cellText(cell)
       return text === '店名' || text === '品牌'

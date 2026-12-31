@@ -1,7 +1,8 @@
 import { api } from '../api.js'
 import { h, isAbortError, setChildren } from '../lib/dom.js'
 import { icon } from '../lib/icons.js'
-import { errorState, skeletonBlock } from '../components/states.js'
+import { formatNumber } from '../lib/format.js'
+import { emptyState, errorState, skeletonBlock } from '../components/states.js'
 
 function tipCard(tip) {
   const method = tip.method || '省钱'
@@ -9,7 +10,7 @@ function tipCard(tip) {
   return h('article', { class: 'tip-card' },
     h('div', { class: 'tip-top' },
       h('span', { class: 'tip-method' }, icon(isApp ? 'store' : 'compass', 15), method),
-      h('span', { class: 'tip-number' }, tip.sourceRow ? `#${String(tip.sourceRow - 1).padStart(2, '0')}` : ''),
+      h('span', { class: 'tip-number' }, tip.sourceRow > 1 ? `#${String(tip.sourceRow - 1).padStart(2, '0')}` : ''),
     ),
     h('h2', { class: 'tip-name' }, tip.name),
     tip.example ? h('p', { class: 'tip-example' }, tip.example) : null,
@@ -43,11 +44,21 @@ export function render(container, ctx) {
     try {
       const result = await api.tips({ signal: ctx.signal })
       if (ctx.signal.aborted) return
+      const tips = result.tips ?? []
+      if (tips.length === 0) {
+        setChildren(resultsRegion, emptyState({
+          iconName: 'wallet',
+          title: '暂时没有省钱攻略',
+          description: '当前快照里还没有省钱攻略记录。',
+        }))
+        ctx.markReady?.()
+        return
+      }
       setChildren(resultsRegion,
         h('div', { class: 'results-summary', role: 'status', 'aria-live': 'polite' },
-          h('span', {}, h('strong', {}, result.total), ' 个省钱办法'),
+          h('span', {}, h('strong', {}, formatNumber(result.total ?? tips.length)), ' 个省钱办法'),
         ),
-        h('div', { class: 'tip-grid', role: 'list' }, ...result.tips.map((tip) => {
+        h('div', { class: 'tip-grid', role: 'list' }, ...tips.map((tip) => {
           const card = tipCard(tip)
           card.setAttribute('role', 'listitem')
           return card

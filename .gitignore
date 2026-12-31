@@ -59,6 +59,7 @@ Thumbs.db
 # Generated snapshot scratch files
 # ---------------------------------------------------------------------------
 database/source/*.tmp
+database/source/*.partial.json
 
 # Raw Tencent Docs snapshot: contributor nicknames, addresses and contact
 # details. Keep it local; fetch it with `pnpm fetch:sheet` before building.

@@ -36,25 +36,37 @@ export function render(container, ctx) {
     autocomplete: 'off',
     spellcheck: 'false',
   })
-  const searchForm = h('form', { class: 'search-box search-box--toolbar', role: 'search', onsubmit: (event) => {
-    event.preventDefault()
-    const q = input.value.trim()
+  function applySearch(raw, { scroll = true } = {}) {
+    const q = String(raw ?? '').trim()
     if (q === state.q) return
     state.q = q
     state.page = 1
     updateUrl()
-    fetchItems({ scroll: true })
+    fetchItems({ scroll })
+  }
+
+  const searchForm = h('form', { class: 'search-box search-box--toolbar', role: 'search', onsubmit: (event) => {
+    event.preventDefault()
+    applySearch(input.value, { scroll: true })
   } },
   h('div', { class: 'search-field' },
     icon('search', 18, 'search-leading'),
     input,
     h('button', { class: 'search-submit', type: 'submit' }, icon('search', 16), h('span', {}, '搜索')),
   ))
+  input.addEventListener('search', () => {
+    if (input.value.trim() === '' && state.q !== '') {
+      applySearch('', { scroll: false })
+    }
+  }, { signal: ctx.signal })
   createAutocomplete({
     input,
     host: searchForm,
     signal: ctx.signal,
     ariaLabel: '搜索深圳美食',
+    onSelect: (suggestion) => {
+      applySearch(suggestion.value ?? suggestion.label ?? suggestion.name ?? input.value, { scroll: true })
+    },
   })
 
   const segmentOptions = [
@@ -80,7 +92,9 @@ export function render(container, ctx) {
   const sortSelect = h('select', { class: 'select', 'aria-label': '排序方式' },
     h('option', { value: 'default' }, '默认排序'),
     h('option', { value: 'praise' }, '夯最多'),
+    h('option', { value: 'likes' }, '点赞最多'),
     h('option', { value: 'feedback' }, '反馈最多'),
+    h('option', { value: 'criticism' }, '拉最多'),
     h('option', { value: 'name' }, '按名称'),
   )
   sortSelect.value = state.sort
@@ -126,11 +140,18 @@ export function render(container, ctx) {
   updateDistrictVisibility()
 
   let meta = null
-  let lastResult = null
   let hasRendered = false
   let listController = null
+  let cleanupListAbort = null
   let requestSeq = 0
   let skeletonTimer
+
+  ctx.signal.addEventListener('abort', () => {
+    clearTimeout(skeletonTimer)
+    cleanupListAbort?.()
+    cleanupListAbort = null
+    listController?.abort()
+  }, { once: true })
 
   function urlForState() {
     const query = buildExploreQuery(state)
@@ -268,16 +289,32 @@ export function render(container, ctx) {
   }
 
   function nextListController() {
+    cleanupListAbort?.()
+    cleanupListAbort = null
     listController?.abort()
     const controller = new AbortController()
     listController = controller
-    if (ctx.signal.aborted) controller.abort()
-    else ctx.signal.addEventListener('abort', () => controller.abort(), { once: true })
-    return controller
+    const onParentAbort = () => controller.abort()
+    if (ctx.signal.aborted) {
+      controller.abort()
+    } else {
+      ctx.signal.addEventListener('abort', onParentAbort, { once: true })
+      cleanupListAbort = () => ctx.signal.removeEventListener('abort', onParentAbort)
+    }
+    return {
+      controller,
+      cleanup: () => {
+        ctx.signal.removeEventListener('abort', onParentAbort)
+        if (listController === controller) {
+          listController = null
+          cleanupListAbort = null
+        }
+      },
+    }
   }
 
   async function fetchItems({ initial = false, scroll = false } = {}) {
-    const controller = nextListController()
+    const { controller, cleanup } = nextListController()
     const seq = ++requestSeq
     if (!initial && hasRendered) {
       resultsRegion.classList.add('is-loading')
@@ -300,7 +337,6 @@ export function render(container, ctx) {
         state.page = result.page
         updateUrl({ replace: true })
       }
-      lastResult = result
       hasRendered = true
       renderResults(result)
       ctx.markReady?.()
@@ -313,9 +349,14 @@ export function render(container, ctx) {
       setChildren(resultsRegion, errorState({
         title: '检索结果加载失败',
         description: error?.message || '请稍后再试。',
-        onRetry: () => fetchItems({ initial: !hasRendered }),
+        onRetry: () => {
+          if (!meta) loadMeta()
+          fetchItems({ initial: !hasRendered })
+        },
       }))
       ctx.markReady?.()
+    } finally {
+      cleanup()
     }
   }
 
@@ -327,24 +368,33 @@ export function render(container, ctx) {
     resultsRegion.scrollIntoView({ block: 'start', behavior: 'smooth' })
   }
 
-  async function init() {
+  async function loadMeta() {
     try {
       const nextMeta = await api.meta({ signal: ctx.signal })
       if (ctx.signal.aborted) return
       meta = nextMeta
+      const validDistricts = new Set((meta.districts ?? []).map((entry) => entry.name))
+      let districtDropped = false
+      if (state.district && validDistricts.size > 0 && !validDistricts.has(state.district)) {
+        state.district = ''
+        state.page = 1
+        districtDropped = true
+      }
       renderDistrictChips()
       updateDistrictVisibility()
-      await fetchItems({ initial: !hasRendered })
+      if (districtDropped) {
+        updateUrl({ replace: true })
+        fetchItems({ initial: !hasRendered })
+      }
     } catch (error) {
       if (isAbortError(error) || ctx.signal.aborted) return
-      clearTimeout(skeletonTimer)
-      setChildren(resultsRegion, errorState({
-        title: '筛选与结果加载失败',
-        description: error?.message || '请稍后再试。',
-        onRetry: () => init(),
-      }))
-      ctx.markReady?.()
+      // Keep items interactive even if district metadata transiently fails.
     }
+  }
+
+  function init() {
+    loadMeta()
+    fetchItems({ initial: !hasRendered })
   }
 
   media.addEventListener('change', applyView, { signal: ctx.signal })

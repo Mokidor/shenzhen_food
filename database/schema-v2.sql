@@ -226,7 +226,7 @@ CREATE TABLE recommendations (
 CREATE INDEX idx_recommendations_shop ON recommendations(shop_id, status);
 CREATE INDEX idx_recommendations_user ON recommendations(user_id);
 CREATE UNIQUE INDEX ux_recommendations_sheet_row
-  ON recommendations(source_tab, source_row) WHERE origin = 'sheet';
+  ON recommendations(source_tab, source_row) WHERE origin = 'sheet' AND status = 'published';
 
 -- Negative/avoidance reports. A report targets a concrete shop (shop_id), a
 -- brand, or an area-wide advisory. Brand/area reports are blacklist-only and
@@ -266,7 +266,7 @@ CREATE INDEX idx_reports_shop ON reports(shop_id, status);
 CREATE INDEX idx_reports_target ON reports(target_kind, target_normalized);
 CREATE INDEX idx_reports_reporter ON reports(reporter_user_id);
 CREATE UNIQUE INDEX ux_reports_sheet_row
-  ON reports(source_tab, source_row) WHERE origin = 'sheet';
+  ON reports(source_tab, source_row) WHERE origin = 'sheet' AND status = 'published';
 
 -- One live evaluation per logged-in user per recommendation: 1 = 夯, -1 = 拉.
 -- A shop with several recommended dishes can collect one vote for each dish;

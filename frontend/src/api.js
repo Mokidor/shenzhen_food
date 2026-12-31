@@ -1,3 +1,5 @@
+import { isAbortError } from './lib/dom.js'
+
 export class ApiError extends Error {
   constructor(message, status = 0, payload = null) {
     super(message)
@@ -37,13 +39,13 @@ async function request(path, { signal, params, method = 'GET', body } = {}) {
       cache: 'no-store',
     })
   } catch (error) {
-    if (error?.name === 'AbortError') throw error
+    if (signal?.aborted || isAbortError(error)) throw error
     throw new ApiError('网络连接失败，请稍后再试。')
   }
 
   let responseBody = null
   try { responseBody = await response.json() } catch (error) {
-    if (error?.name === 'AbortError') throw error
+    if (signal?.aborted || isAbortError(error)) throw error
   }
   if (!response.ok) {
     const message = responseBody?.error?.message || `请求失败（${response.status}）`

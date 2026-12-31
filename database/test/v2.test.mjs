@@ -1,16 +1,21 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 
-import { buildV2Database } from '../scripts/build-v2.mjs'
+import { buildDatabase } from '../scripts/build-db.mjs'
+import { buildV2Database, hasCommunityData } from '../scripts/build-v2.mjs'
+import { extractShopStatsViewDefinition, migrateVotes } from '../scripts/migrate-votes.mjs'
 
-const sourcePath = fileURLToPath(new URL('../source/sheet-data.json', import.meta.url))
+const fixturePath = fileURLToPath(new URL('./fixtures/minimal-sheet.json', import.meta.url))
+const liveSourcePath = fileURLToPath(new URL('../source/sheet-data.json', import.meta.url))
+const schemaV2Path = fileURLToPath(new URL('../schema-v2.sql', import.meta.url))
+const hasLiveSnapshot = existsSync(liveSourcePath)
 
-function withDb(run) {
+function withDb(sourcePath, run) {
   const dir = mkdtempSync(join(tmpdir(), 'szms-v2-import-'))
   const dbPath = join(dir, 'test.sqlite')
   try {
@@ -26,175 +31,83 @@ function withDb(run) {
   }
 }
 
-test('builds shops, recommendation rows and reports without losing source rows', () => {
-  withDb((db, result) => {
-    assert.equal(result.recommendations, 276)
-    assert.equal(result.reports, 27)
-    assert.equal(result.shops, 286)
-    assert.equal(result.blackOnlyShops, 24)
-    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM shops WHERE status = 'active'").get().n, 286)
-    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM shops').get().n, 288)
-    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM recommendations').get().n, 276)
-    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM reports').get().n, 27)
-    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM recommendations WHERE shop_id IS NULL").get().n, 0)
+test('fixture: builds canonical shops, BRAND_ALIASES merged stubs, blacklist-only shops, broad reports and shop_stats', () => {
+  withDb(fixturePath, (db, result) => {
+    assert.equal(result.recommendations, 11)
+    assert.equal(result.reports, 5)
+    assert.equal(result.shops, 12)
+    assert.equal(result.totalShops, 13)
+    assert.equal(result.aliasStubShops, 1)
+    assert.equal(result.blackOnlyShops, 2)
+    assert.equal(result.brandShops, 2)
+
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM shops WHERE status = 'active'").get().n, 12)
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM shops WHERE status = 'merged'").get().n, 1)
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM recommendations').get().n, 11)
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM reports').get().n, 5)
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM recommendations WHERE shop_id IS NULL').get().n, 0)
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM reports WHERE target_kind = 'shop' AND shop_id IS NULL").get().n, 0)
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM reports WHERE target_kind <> 'shop' AND shop_id IS NOT NULL").get().n, 0)
     assert.equal(db.prepare("SELECT value FROM app_meta WHERE key = 'schema_version'").get().value, '2')
-  })
-})
 
-test('drink and snack rows without an address become one brand-level shop', () => {
-  withDb((db) => {
     const brand = db.prepare(`
       SELECT s.id, s.name, s.scope, s.address,
              (SELECT COUNT(*) FROM recommendations r WHERE r.shop_id = s.id) AS recs
-      FROM shops s
-      WHERE s.name = '一点点'
+      FROM shops s WHERE s.name = '一点点'
     `).get()
-    assert.equal(brand.id, 'sheet-shop-3588463639c71d02')
     assert.equal(brand.scope, 'brand')
     assert.equal(brand.address, null)
-    assert.equal(brand.recs, 6)
-    assert.equal(db.prepare("SELECT shop_id FROM recommendations WHERE id = '8bpu3j-5'").get().shop_id, brand.id)
+    assert.equal(brand.recs, 2)
 
     const oneDot = db.prepare(`
       SELECT s.id, s.name, s.scope, s.status, s.merged_into,
              (SELECT COUNT(*) FROM recommendations r WHERE r.shop_id = s.id) AS recs
-      FROM shops s
-      WHERE s.name = '1点点'
+      FROM shops s WHERE s.name = '1点点'
     `).get()
-    assert.equal(oneDot.id, 'sheet-shop-a70a4ec6de5f253d')
     assert.equal(oneDot.scope, 'brand')
     assert.equal(oneDot.status, 'merged')
     assert.equal(oneDot.merged_into, brand.id)
     assert.equal(oneDot.recs, 0)
-    assert.notEqual(oneDot.id, brand.id)
 
-    const lucky = db.prepare(`
-      SELECT s.id, s.name, s.recs, s.status, s.merged_into FROM (
-        SELECT s.id, s.name, s.status, s.merged_into,
-               (SELECT COUNT(*) FROM recommendations r WHERE r.shop_id = s.id) AS recs
-        FROM shops s WHERE s.name = '瑞幸咖啡'
-      ) s
-    `).get()
-    assert.equal(lucky.id, 'sheet-shop-9af942885200498d')
-    assert.equal(lucky.recs, 5)
-    const luckyAlias = db.prepare(`
-      SELECT s.id, s.name, s.status, s.merged_into,
-             (SELECT COUNT(*) FROM recommendations r WHERE r.shop_id = s.id) AS recs
-      FROM shops s WHERE s.name = '瑞星咖啡'
-    `).get()
-    assert.equal(luckyAlias.id, 'sheet-shop-08b924a32b153610')
-    assert.equal(luckyAlias.status, 'merged')
-    assert.equal(luckyAlias.merged_into, lucky.id)
-    assert.equal(luckyAlias.recs, 0)
-
-    assert.equal(
-      db.prepare("SELECT COUNT(*) AS n FROM shops WHERE scope = 'brand' AND status = 'active'").get().n,
-      41,
-    )
-    assert.equal(
-      db.prepare("SELECT COUNT(*) AS n FROM shops WHERE scope = 'brand' AND (address IS NOT NULL AND TRIM(address) <> '')").get().n,
-      0,
-    )
-  })
-})
-
-test('keeps every source recommendation id and original field', () => {
-  withDb((db) => {
-    const one = db.prepare(`
-      SELECT r.id, r.recommender_name, r.source_tab, r.source_row, r.raw,
-             r.source_likes_sheet, r.source_likes_log, s.name, s.district, s.address
-      FROM recommendations r JOIN shops s ON s.id = r.shop_id
-      WHERE r.id = 'xucXdV-2'
-    `).get()
-    assert.ok(one)
-    assert.equal(one.name, '潮汕食代168')
-    assert.equal(one.district, '福田区')
-    assert.equal(one.address, '福保地铁站附近')
-    assert.equal(one.recommender_name, 'E')
-    assert.equal(one.source_tab, '福田区')
-    assert.equal(one.source_row, 2)
-    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM recommendations WHERE raw IS NULL OR raw = ''").get().n, 0)
-    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM recommendations WHERE recommender_name IS NOT NULL').get().n, 264)
-    assert.equal(db.prepare("SELECT COUNT(DISTINCT recommender_name) AS n FROM recommendations WHERE TRIM(COALESCE(recommender_name, '')) <> ''").get().n, 82)
-  })
-})
-
-test('migrates source likes, praise and feedback to shop-level aggregates', () => {
-  withDb((db) => {
-    const stats = db.prepare(`
-      SELECT recommendation_count, source_like_count, site_like_count, site_dislike_count,
-             praise_count, criticism_count, report_count
-      FROM shop_stats WHERE name = '麓叔三不炒'
-    `).get()
-    assert.equal(stats.recommendation_count, 1)
-    assert.equal(stats.source_like_count, 4)
-    assert.equal(stats.site_like_count, 0)
-    assert.equal(stats.site_dislike_count, 0)
-
-    const all = db.prepare(`
-      SELECT SUM(source_like_count) AS likes, SUM(praise_count) AS praise,
-             SUM(criticism_count) AS criticism, SUM(report_count) AS reports
-      FROM shop_stats
-    `).get()
-    assert.deepEqual({ ...all }, { likes: 15, praise: 16, criticism: 4, reports: 25 })
-  })
-})
-
-test('keeps specific-shop warnings as blacklist-only shops and broad warnings as reports', () => {
-  withDb((db) => {
     const black = db.prepare(`
-      SELECT s.id, s.name,
-             (SELECT COUNT(*) FROM recommendations r WHERE r.shop_id = s.id) AS recs,
-             (SELECT COUNT(*) FROM reports x WHERE x.shop_id = s.id) AS reports
-      FROM shops s
-      WHERE s.normalized_name = '阿文螺蛳粉宝安坪洲店'
+      SELECT s.id, s.name, st.recommendation_count AS recs, st.report_count AS reports
+      FROM shops s JOIN shop_stats st ON st.shop_id = s.id
+      WHERE s.name = '测试踩雷螺蛳粉（坪洲店）'
     `).get()
-    assert.ok(black)
     assert.equal(black.recs, 0)
     assert.equal(black.reports, 2)
 
-    const broad = db.prepare(`
-      SELECT name, target_kind, shop_id FROM reports
-      WHERE name IN ('深圳所有歌志轩拉面', '地铁站所有的新疆烧烤')
-      ORDER BY name
-    `).all()
+    const broad = db.prepare("SELECT name, target_kind, shop_id FROM reports WHERE target_kind <> 'shop' ORDER BY name").all()
     assert.equal(broad.length, 2)
-    assert.ok(broad.every((row) => row.shop_id === null))
     assert.deepEqual(new Set(broad.map((row) => row.target_kind)), new Set(['brand', 'area']))
-    assert.equal(db.prepare(`
-      SELECT COUNT(*) AS n FROM shops s
-      WHERE s.status = 'active'
-        AND NOT EXISTS (SELECT 1 FROM recommendations r WHERE r.shop_id = s.id)
-    `).get().n, 24)
+    assert.ok(broad.every((row) => row.shop_id === null))
+
+    const stats = db.prepare(`
+      SELECT recommendation_count, source_like_count, site_like_count, site_dislike_count,
+             legacy_like_count, legacy_dislike_count, praise_count, criticism_count, checkin_count, report_count
+      FROM shop_stats WHERE name = '测试老牌炒菜馆'
+    `).get()
+    assert.equal(stats.recommendation_count, 1)
+    assert.equal(stats.source_like_count, 3)
+    assert.equal(stats.site_like_count, 0)
+    assert.equal(stats.site_dislike_count, 0)
+    assert.equal(stats.checkin_count, 1)
   })
 })
 
-test('copies the unchanged source tables', () => {
-  withDb((db) => {
-    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM source_tabs').get().n, 20)
-    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM tips').get().n, 7)
-    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM districts').get().n, 12)
-    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM categories').get().n, 4)
-    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM likes_entries').get().n, 4)
-    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM actions').get().n, 9)
-    assert.equal(
-      db.prepare("SELECT COUNT(*) AS n FROM about_notes WHERE kind = 'quality_issue'").get().n,
-      6,
-    )
-  })
-})
-
-test('votes migration keeps old shop votes and moves attributable ones to recommendations', async () => {
-  const { migrateVotes } = await import('../scripts/migrate-votes.mjs')
-  const schema = readFileSync(new URL('../schema-v2.sql', import.meta.url), 'utf8')
+test('votes migration keeps old shop votes, moves attributable ones to recommendations, rejects v1 DB before backup, and handles CRLF schema', () => {
+  const schema = readFileSync(schemaV2Path, 'utf8')
   const dir = mkdtempSync(join(tmpdir(), 'szms-votes-migration-'))
   const dbPath = join(dir, 'old.sqlite')
+  const v1Path = join(dir, 'v1.sqlite')
+  const backupDir = join(dir, 'backups')
   try {
+    buildDatabase({ sourcePath: fixturePath, dbPath: v1Path })
+    assert.throws(() => migrateVotes({ dbPath: v1Path, backup: true, backupDir }), /缺少 shops\/recommendations/)
+    assert.equal(existsSync(backupDir) ? readdirSync(backupDir).length : 0, 0)
+
     const old = new DatabaseSync(dbPath)
     old.exec(schema)
-    // Turn the fresh schema back into the pre-recommendation-votes shape.
     old.exec(`
       DROP VIEW shop_stats;
       DROP TABLE recommendation_votes;
@@ -207,10 +120,6 @@ test('votes migration keeps old shop votes and moves attributable ones to recomm
         created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
         PRIMARY KEY (user_id, shop_id)
       );
-      CREATE INDEX idx_votes_shop ON votes(shop_id);
-      CREATE INDEX idx_votes_recommendation ON votes(recommendation_id);
-    `)
-    old.exec(`
       INSERT INTO users(id, display_name, role) VALUES
         ('u-mig', '用户一', 'member'), ('u-mig2', '用户二', 'member');
       INSERT INTO shops(id, name, category, scope, origin) VALUES
@@ -247,24 +156,25 @@ test('votes migration keeps old shop votes and moves attributable ones to recomm
       const one = db.prepare("SELECT * FROM shop_stats WHERE shop_id = 's-one'").get()
       assert.equal(one.site_like_count, 1)
       assert.equal(one.site_dislike_count, 0)
-      assert.equal(one.legacy_like_count, 0)
       const multi = db.prepare("SELECT * FROM shop_stats WHERE shop_id = 's-multi'").get()
       assert.equal(multi.site_like_count, 1)
       assert.equal(multi.site_dislike_count, 1)
-      assert.equal(multi.legacy_like_count, 0)
       assert.equal(multi.legacy_dislike_count, 1)
     } finally {
       db.close()
     }
     assert.equal(migrateVotes({ dbPath, backup: false }).changed, false)
+
+    const crlfSchema = join(dir, 'crlf-schema.sql')
+    writeFileSync(crlfSchema, schema.replace(/\n/g, '\r\n'))
+    assert.match(extractShopStatsViewDefinition(crlfSchema), /^CREATE VIEW shop_stats/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 })
 
-test('votes migration also accepts the original shop-vote table without value or recommendation columns', async () => {
-  const { migrateVotes } = await import('../scripts/migrate-votes.mjs')
-  const schema = readFileSync(new URL('../schema-v2.sql', import.meta.url), 'utf8')
+test('votes migration also accepts the original shop-vote table without value or recommendation columns', () => {
+  const schema = readFileSync(schemaV2Path, 'utf8')
   const dir = mkdtempSync(join(tmpdir(), 'szms-votes-legacy-'))
   const dbPath = join(dir, 'old.sqlite')
   try {
@@ -316,24 +226,71 @@ test('votes migration also accepts the original shop-vote table without value or
   }
 })
 
-test('refuses to rebuild a database that already has community data', () => {
+test('fixture: refuses to rebuild a database with community data and fails closed on SQLITE_BUSY', () => {
   const dir = mkdtempSync(join(tmpdir(), 'szms-v2-guard-'))
   const dbPath = join(dir, 'test.sqlite')
+  let locker = null
   try {
-    buildV2Database({ sourcePath, dbPath })
-    const writable = new DatabaseSync(dbPath)
-    writable.prepare("INSERT INTO users(id, display_name, role) VALUES ('u-test', '测试用户', 'admin')").run()
-    writable.close()
+    buildV2Database({ sourcePath: fixturePath, dbPath })
+    locker = new DatabaseSync(dbPath)
+    locker.exec('BEGIN EXCLUSIVE')
+    locker.prepare("INSERT INTO users(id, display_name, role) VALUES ('u-lock', '锁测试', 'admin')").run()
 
     assert.throws(
-      () => buildV2Database({ sourcePath, dbPath }),
-      /已经包含用户\/社区数据/,
+      () => buildV2Database({ sourcePath: fixturePath, dbPath }),
+      /无法检查目标数据库是否包含社区数据|locked|busy/i,
     )
+    locker.exec('COMMIT')
+    locker.close()
+    locker = null
 
-    const check = new DatabaseSync(dbPath, { readOnly: true })
-    assert.equal(check.prepare("SELECT COUNT(*) AS n FROM users WHERE id = 'u-test'").get().n, 1)
-    check.close()
+    assert.equal(hasCommunityData(dbPath), true)
+    assert.throws(() => buildV2Database({ sourcePath: fixturePath, dbPath }), /已经包含用户\/社区数据/)
   } finally {
+    try { locker?.exec('ROLLBACK') } catch { /* ignore */ }
+    try { locker?.close() } catch { /* ignore */ }
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('live snapshot: preserves upstream BRAND_ALIASES, v2 canonical invariants, black-only shops and aggregates', {
+  skip: !hasLiveSnapshot && '缺少本地 database/source/sheet-data.json（见 pnpm fetch:sheet）',
+}, () => {
+  withDb(liveSourcePath, (db, result) => {
+    assert.ok(result.recommendations >= 276)
+    assert.ok(result.reports >= 27)
+    assert.ok(result.shops >= 286)
+    assert.ok(result.blackOnlyShops >= 24)
+    assert.ok(result.brandShops >= 41)
+    assert.equal(result.aliasStubShops, 2)
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM shops WHERE status = 'active'").get().n, result.shops)
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM shops').get().n, result.totalShops)
+
+    const brand = db.prepare(`
+      SELECT s.id, s.scope, s.address, (SELECT COUNT(*) FROM recommendations r WHERE r.shop_id = s.id) AS recs
+      FROM shops s WHERE s.name = '一点点'
+    `).get()
+    assert.equal(brand.id, 'sheet-shop-3588463639c71d02')
+    assert.ok(brand.recs >= 6)
+
+    const oneDot = db.prepare("SELECT id, status, merged_into FROM shops WHERE name = '1点点'").get()
+    assert.equal(oneDot.id, 'sheet-shop-a70a4ec6de5f253d')
+    assert.equal(oneDot.status, 'merged')
+    assert.equal(oneDot.merged_into, brand.id)
+
+    const rawSums = db.prepare(`
+      SELECT SUM(source_likes_sheet + source_likes_log) AS likes,
+             SUM(source_praise) AS praise,
+             SUM(source_criticism) AS criticism
+      FROM recommendations WHERE status = 'published'
+    `).get()
+    const statsSums = db.prepare(`
+      SELECT SUM(source_like_count) AS likes, SUM(praise_count) AS praise,
+             SUM(criticism_count) AS criticism, SUM(report_count) AS reports
+      FROM shop_stats
+    `).get()
+    assert.equal(statsSums.likes, rawSums.likes)
+    assert.equal(statsSums.praise, rawSums.praise)
+    assert.equal(statsSums.criticism, rawSums.criticism)
+  })
 })

@@ -60,6 +60,11 @@ export function createSegmented({ options, value, ariaLabel = '分类', onChange
   // Paint the initial selection before the caller mounts the control.
   setValue(value, { silent: true })
   requestAnimationFrame(moveIndicator)
+  if (document.fonts?.ready) {
+    document.fonts.ready.then(() => {
+      if (!signal?.aborted) moveIndicator()
+    }).catch(() => {})
+  }
   if (signal) {
     window.addEventListener('resize', () => requestAnimationFrame(moveIndicator), { passive: true, signal })
   }

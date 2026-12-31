@@ -31,13 +31,14 @@ function focusableElements(root) {
 /**
  * Open the "今天吃什么" picker. The module is loaded on demand from the home
  * page so the modal code stays out of the first-screen JavaScript budget.
- * @param {{trigger?: HTMLElement|null, meta?: object|null}} options
+ * @param {{trigger?: HTMLElement|null, meta?: object|null, signal?: AbortSignal|null}} options
  */
-export function openRandomPicker({ trigger = null, meta = null } = {}) {
+export function openRandomPicker({ trigger = null, meta = null, signal = null } = {}) {
   if (activePicker) {
     activePicker.focus()
     return
   }
+  if (signal?.aborted) return
 
   const opener = trigger instanceof HTMLElement ? trigger : (document.activeElement instanceof HTMLElement ? document.activeElement : null)
   lockBody()
@@ -271,11 +272,14 @@ export function openRandomPicker({ trigger = null, meta = null } = {}) {
     }
   }
 
+  const onRouteAbort = () => close({ immediate: true })
+
   function close({ immediate = false } = {}) {
     if (closed) return
     closed = true
     metaController?.abort()
     drawController?.abort()
+    signal?.removeEventListener('abort', onRouteAbort)
     document.removeEventListener('keydown', onKeydown)
     window.removeEventListener('popstate', onPopstate)
     overlay.classList.remove('is-open')
@@ -383,6 +387,7 @@ export function openRandomPicker({ trigger = null, meta = null } = {}) {
   activePicker = instance
   if (opener?.isConnected) opener.setAttribute('aria-expanded', 'true')
   document.body.append(overlay)
+  signal?.addEventListener('abort', onRouteAbort, { once: true })
   document.addEventListener('keydown', onKeydown)
   window.addEventListener('popstate', onPopstate)
   showPlaceholder()

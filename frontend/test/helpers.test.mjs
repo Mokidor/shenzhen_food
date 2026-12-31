@@ -105,6 +105,11 @@ test('display feedback merges source and site evaluations into 夯/拉 and deriv
     feedbackTotals({ praise: 16, criticism: 4, sourceLikes: 15, siteLikes: 9, siteDislikes: 2, likes: 24, checkins: 99 }),
     { positive: 40, negative: 6, checkins: 46 },
   )
+  assert.deepEqual(feedbackTotals(null), { positive: 0, negative: 0, checkins: 0 })
+  assert.deepEqual(
+    feedbackTotals({ praise: 'bad', siteLikes: 2 }),
+    { positive: 2, negative: 0, checkins: 2 },
+  )
 })
 
 test('recommendation feedback stays scoped to one dish', async () => {
@@ -114,9 +119,9 @@ test('recommendation feedback stays scoped to one dish', async () => {
     { positive: 4, negative: 4, checkins: 8 },
   )
   assert.deepEqual(recommendationFeedback({}), { positive: 0, negative: 0, checkins: 0 })
+  assert.deepEqual(recommendationFeedback(null), { positive: 0, negative: 0, checkins: 0 })
   assert.deepEqual(recommendationFeedback({ item: '茉莉花香拿铁', praise: 1, criticism: 3 }), { positive: 1, negative: 3, checkins: 4 })
 })
-
 
 test('wechat login channel follows the browser and configured providers', async () => {
   const { pickWechatChannel } = await import('../src/lib/auth.js')
@@ -125,4 +130,55 @@ test('wechat login channel follows the browser and configured providers', async 
   assert.equal(pickWechatChannel(both, 'Mozilla/5.0 Chrome/140'), 'website_app')
   assert.equal(pickWechatChannel({ wechat: { service_account: true, website_app: false } }, 'Mozilla/5.0 Chrome/140'), null)
   assert.equal(pickWechatChannel({ wechat: { service_account: false, website_app: true } }, 'Mozilla/5.0 MicroMessenger/8.0'), 'website_app')
+})
+
+test('map links reject non-ASCII trailing text, outside-Shenzhen c=340 lock, and null/zero coords', async () => {
+  const { buildMapLink, buildMapHref, buildCenteredMapLink, getMapCityCode } = await import('../src/lib/map.js')
+
+  const adjacentCjk = {
+    id: 'shop-cjk-link',
+    name: '测试烧烤',
+    address: '地铁口旁边https://j.map.baidu.com/1e/up0M（出口步行50米）',
+  }
+  assert.equal(buildMapLink(adjacentCjk), 'https://j.map.baidu.com/1e/up0M')
+  assert.equal(buildMapHref(adjacentCjk), 'https://j.map.baidu.com/1e/up0M')
+
+  const unlistedOutside = {
+    name: '珠海海鲜档',
+    district: '深圳市外',
+    address: '珠海市香洲区情侣路',
+  }
+  assert.equal(getMapCityCode(unlistedOutside), null)
+  const outsideUrl = new URL(buildMapLink(unlistedOutside))
+  assert.equal(outsideUrl.searchParams.get('s'), 's&wd=珠海海鲜档 珠海市香洲区情侣路')
+  assert.equal(outsideUrl.searchParams.get('s').includes('&c=340'), false)
+
+  const shop = { id: 'shop-1', name: '潮汕食代168', district: '福田区', address: '福保地铁站附近' }
+  for (const invalidPlace of [null, {}, { x: null, y: null }, { x: '', y: '' }, { x: 0, y: 0 }]) {
+    const fallback = new URL(buildCenteredMapLink(shop, invalidPlace))
+    assert.equal(fallback.searchParams.get('l'), '15')
+    assert.equal(fallback.searchParams.get('c'), '12697005.691847,2560328.6694923')
+  }
+})
+
+test('format helpers parse SQLite UTC timestamps and extract Unicode first glyphs safely', async () => {
+  const { formatDate, formatDateTime, firstGlyph } = await import('../src/lib/format.js')
+
+  assert.equal(formatDateTime('2026-12-30 06:15:00'), formatDateTime('2026-12-30T06:15:00Z'))
+  assert.equal(formatDateTime('2026-12-30 06:15:00'), '2026/12/30 14:15')
+  assert.equal(formatDate('2026-12-30 18:00:00'), '2026/12/31')
+  assert.equal(formatDate('not-a-date'), '—')
+  assert.equal(formatDateTime(null), '—')
+
+  assert.equal(firstGlyph('🍜拉面馆'), '🍜')
+  assert.equal(firstGlyph('  潮汕食代168'), '潮')
+  assert.equal(firstGlyph(''), '')
+  assert.equal(firstGlyph(null), '')
+})
+
+test('countRoll uses exact 5% per-cell percentage transform', async () => {
+  const { readFileSync } = await import('node:fs')
+  const { fileURLToPath } = await import('node:url')
+  const rollSource = readFileSync(fileURLToPath(new URL('../src/components/countRoll.js', import.meta.url)), 'utf8')
+  assert.match(rollSource, /translateY\(\$\{-\(target \* 5\)\}%\)/)
 })

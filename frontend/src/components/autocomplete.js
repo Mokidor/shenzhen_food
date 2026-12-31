@@ -103,20 +103,18 @@ export function createAutocomplete({
     else if (itemBottom > panelBottom) panel.scrollTop = itemBottom - panel.clientHeight
   }
 
-  function renderPanel() {
+  function renderPanel({ initialIndex = -1 } = {}) {
     panel.replaceChildren()
     optionButtons = []
+    activeIndex = -1
+    input.removeAttribute('aria-activedescendant')
 
     panel.scrollTop = 0
     if (loading) {
-      activeIndex = -1
-      input.removeAttribute('aria-activedescendant')
       panel.append(h('div', { class: 'autocomplete-status' }, '正在搜索…'))
       return
     }
     if (items.length === 0) {
-      activeIndex = -1
-      input.removeAttribute('aria-activedescendant')
       panel.append(h('div', { class: 'autocomplete-status' }, '没有匹配项，按 Enter 直接搜索'))
       return
     }
@@ -149,10 +147,11 @@ export function createAutocomplete({
       optionButtons.push(button)
       panel.append(button)
     })
-    setActive(0)
+    if (initialIndex >= 0) setActive(initialIndex)
   }
 
   function choose(suggestion) {
+    cancelPending()
     input.value = suggestion.value ?? suggestion.label ?? suggestion.name ?? ''
     const length = input.value.length
     closePanel()
@@ -161,7 +160,7 @@ export function createAutocomplete({
     onSelect?.(suggestion)
   }
 
-  async function refresh({ openNow = false } = {}) {
+  async function refresh({ openNow = false, initialIndex = -1 } = {}) {
     const query = input.value.trim()
     clearTimeout(timer)
     controller?.abort()
@@ -184,9 +183,10 @@ export function createAutocomplete({
 
     const local = new AbortController()
     controller = local
+    const onParentAbort = () => local.abort()
     if (signal) {
       if (signal.aborted) local.abort()
-      else signal.addEventListener('abort', () => local.abort(), { once: true })
+      else signal.addEventListener('abort', onParentAbort, { once: true })
     }
 
     try {
@@ -196,7 +196,7 @@ export function createAutocomplete({
       items = Array.isArray(result?.suggestions) ? result.suggestions.slice(0, 6) : []
       loadedQuery = query
       loading = false
-      renderPanel()
+      renderPanel({ initialIndex })
       openPanel()
     } catch (error) {
       if (isAbortError(error) || local.signal.aborted) return
@@ -206,6 +206,7 @@ export function createAutocomplete({
       renderPanel()
       openPanel()
     } finally {
+      if (signal) signal.removeEventListener('abort', onParentAbort)
       if (controller === local) controller = null
     }
   }
@@ -250,16 +251,19 @@ export function createAutocomplete({
         const query = input.value.trim()
         if (!query) return
         if (loadedQuery === query && items.length > 0 && lastQuery === query) {
-          renderPanel()
+          renderPanel({ initialIndex: event.key === 'ArrowDown' ? 0 : items.length - 1 })
           openPanel()
-          setActive(event.key === 'ArrowDown' ? 0 : items.length - 1)
         } else {
-          refresh({ openNow: true })
+          refresh({ openNow: true, initialIndex: event.key === 'ArrowDown' ? 0 : 999 })
         }
         return
       }
       if (!items.length) return
-      setActive(activeIndex + (event.key === 'ArrowDown' ? 1 : -1))
+      if (activeIndex < 0) {
+        setActive(event.key === 'ArrowDown' ? 0 : items.length - 1)
+      } else {
+        setActive(activeIndex + (event.key === 'ArrowDown' ? 1 : -1))
+      }
       return
     }
 

@@ -1,6 +1,6 @@
 /**
- * Read-only data access for the v2 schema. SQL stays here so the HTTP layer
- * only deals with requests, responses and status codes.
+ * Read-only data access for the v2 schema (upstream 23-table schema with bug fixes).
+ * SQL stays here so the HTTP layer only deals with requests, responses and status codes.
  */
 import { DatabaseSync } from 'node:sqlite'
 
@@ -40,13 +40,42 @@ WITH base AS (
 )
 `
 
-const SORT_SQL = {
+// Null-prototype map prevents prototype-chain keys (e.g. "toString", "constructor")
+// from ever being interpolated into ORDER BY.
+const SORT_SQL = Object.freeze(Object.assign(Object.create(null), {
   default: 'shop_sort_order ASC, shop_id ASC',
   likes: '(source_like_count + site_like_count) DESC, praise_count DESC, feedback_count DESC, shop_sort_order ASC, shop_id ASC',
   praise: '(praise_count + source_like_count + site_like_count) DESC, praise_count DESC, feedback_count DESC, shop_sort_order ASC, shop_id ASC',
   feedback: 'feedback_count DESC, (source_like_count + site_like_count) DESC, shop_sort_order ASC, shop_id ASC',
   criticism: '(criticism_count + site_dislike_count) DESC, (source_like_count + site_like_count) DESC, shop_sort_order ASC, shop_id ASC',
   name: 'shop_name COLLATE NOCASE ASC, shop_sort_order ASC, shop_id ASC',
+}))
+
+const WARNING_TOTALS_SQL = `
+  SELECT
+    COUNT(*) AS total_reports,
+    COUNT(DISTINCT CASE
+      WHEN target_kind = 'shop' THEN 'shop:' || shop_id
+      ELSE target_kind || ':' || target_normalized
+    END) AS total_groups
+  FROM reports
+  WHERE status = 'published'
+`
+
+const QUERY_CHUNK_SIZE = 50
+
+function resolveSort(sort) {
+  return typeof sort === 'string' && Object.hasOwn(SORT_SQL, sort)
+    ? SORT_SQL[sort]
+    : SORT_SQL.default
+}
+
+function chunkArray(items, size = QUERY_CHUNK_SIZE) {
+  const chunks = []
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size))
+  }
+  return chunks
 }
 
 function parseJsonArray(value) {
@@ -59,11 +88,17 @@ function parseJsonArray(value) {
 }
 
 function escapeLike(value) {
-  return value.replace(/[\\%_]/g, (character) => `\\${character}`)
+  return String(value).replace(/[\\%_]/g, (character) => `\\${character}`)
 }
 
 function normalizeQuery(value) {
   return String(value ?? '').normalize('NFKC').toLowerCase().trim()
+}
+
+function splitQueryTerms(value, maxTerms = 8) {
+  const normalized = normalizeQuery(value)
+  if (!normalized) return []
+  return normalized.split(/\s+/).filter(Boolean).slice(0, maxTerms)
 }
 
 function snippetOf(row) {
@@ -78,7 +113,8 @@ function snippetOf(row) {
   return flat.length > 150 ? `${flat.slice(0, 150)}…` : flat
 }
 
-function toSummary(row, extras = {}) {
+function toSummary(row, extras = null) {
+  const extraObj = extras && typeof extras === 'object' && !Array.isArray(extras) ? extras : null
   return {
     id: row.shop_id,
     name: row.shop_name,
@@ -105,7 +141,7 @@ function toSummary(row, extras = {}) {
     recommendationCount: row.recommendation_count,
     snippet: snippetOf(row),
     source: { tab: row.source_tab, row: row.source_row },
-    ...extras,
+    ...(extraObj || {}),
   }
 }
 
@@ -138,10 +174,6 @@ function toRecommendation(row, { siteLikes = 0, siteDislikes = 0, myVote = 0 } =
   }
 }
 
-/**
- * A compact recommendation for search cards. Search matching still needs the
- * full notes, so callers compute matches before stripping to this shape.
- */
 function toRecommendationBrief(row, { siteLikes = 0, siteDislikes = 0 } = {}) {
   return {
     id: row.id,
@@ -159,7 +191,6 @@ function toRecommendationBrief(row, { siteLikes = 0, siteDislikes = 0 } = {}) {
   }
 }
 
-/** The name a category uses for a dish/product/service. */
 function recommendationName(row, category) {
   if (category === 'drink' || category === 'snack') return row.item || row.dishes || ''
   return row.dishes || row.item || ''
@@ -174,7 +205,7 @@ function normalizedSearchText(...parts) {
     .toLowerCase()
 }
 
-function recommendationSearchText(row, shop) {
+function recommendationSearchText(row) {
   return normalizedSearchText(
     row.recommender_name,
     row.item,
@@ -189,25 +220,16 @@ function recommendationSearchText(row, shop) {
   )
 }
 
-/**
- * Which recommendation rows does a shop-level search actually point at?
- * Terms already satisfied by the shop identity (name/address/category) are
- * ignored, so searching a shop name does not mark every dish as a match.
- * If no single recommendation contains all remaining terms (for example the
- * terms only appear together in the shop's combined search text), matching
- * any term still beats silently showing only the primary recommendation.
- */
 function matchRecommendations(recs, q, shop) {
-  const terms = String(q ?? '').trim().split(/\s+/).filter(Boolean).slice(0, 8)
-    .map((term) => term.normalize('NFKC').toLowerCase())
+  const terms = splitQueryTerms(q, 8)
   if (terms.length === 0) return []
   const shopText = normalizedSearchText(shop.shop_name, shop.category_label, shop.district, shop.shop_address)
   const specificTerms = terms.filter((term) => !shopText.includes(term))
   if (specificTerms.length === 0) return []
-  const haystacks = recs.map((rec) => recommendationSearchText(rec, shop))
-  const allTerms = recs.filter((rec, index) => specificTerms.every((term) => haystacks[index].includes(term)))
+  const haystacks = recs.map((rec) => recommendationSearchText(rec))
+  const allTerms = recs.filter((_, index) => specificTerms.every((term) => haystacks[index].includes(term)))
   if (allTerms.length > 0) return allTerms
-  return recs.filter((rec, index) => specificTerms.some((term) => haystacks[index].includes(term)))
+  return recs.filter((_, index) => specificTerms.some((term) => haystacks[index].includes(term)))
 }
 
 const RECOMMENDATION_SELECT = `
@@ -274,6 +296,7 @@ function groupWarnings(rows) {
  */
 export function createRepository(dbPath) {
   const db = new DatabaseSync(dbPath, { readOnly: true })
+  db.exec('PRAGMA busy_timeout = 5000')
   const statementCache = new Map()
   const MAX_CACHED_STATEMENTS = 256
   const prepare = (sql) => {
@@ -297,7 +320,7 @@ export function createRepository(dbPath) {
       readCacheVersion = version
     }
     const cached = readCache.get(key)
-    if (cached) return cached
+    if (cached !== undefined) return cached
     const value = compute()
     if (readCache.size >= MAX_READ_CACHE) {
       readCache.delete(readCache.keys().next().value)
@@ -308,6 +331,10 @@ export function createRepository(dbPath) {
 
   const metaValue = (key) => prepare('SELECT value FROM app_meta WHERE key = ?').get(key)?.value
   const count = (sql, ...params) => prepare(sql).get(...params).n
+
+  function ping() {
+    return prepare('SELECT 1 AS ok').get()?.ok === 1
+  }
 
   function categories() {
     return prepare(`
@@ -349,16 +376,23 @@ export function createRepository(dbPath) {
   }
 
   function recommendationCount() {
-    return count("SELECT COUNT(*) AS n FROM recommendations WHERE status = 'published'")
+    return count(`
+      SELECT COUNT(*) AS n
+      FROM recommendations r
+      JOIN shops s ON s.id = r.shop_id
+      WHERE s.status = 'active' AND r.status = 'published'
+    `)
   }
 
   function contributorCount() {
     return count(`
-      SELECT COUNT(DISTINCT recommender_name) AS n
-      FROM recommendations
-      WHERE status = 'published'
-        AND recommender_name IS NOT NULL
-        AND TRIM(recommender_name) <> ''
+      SELECT COUNT(DISTINCT r.recommender_name) AS n
+      FROM recommendations r
+      JOIN shops s ON s.id = r.shop_id
+      WHERE s.status = 'active'
+        AND r.status = 'published'
+        AND r.recommender_name IS NOT NULL
+        AND TRIM(r.recommender_name) <> ''
     `)
   }
 
@@ -381,38 +415,43 @@ export function createRepository(dbPath) {
 
   function recommendationsByShop(shopIds) {
     const result = new Map()
-    if (shopIds.length === 0) return result
-    const placeholders = shopIds.map(() => '?').join(',')
-    const rows = prepare(`
-      SELECT ${RECOMMENDATION_SELECT}
-      FROM recommendations
-      WHERE status = 'published' AND shop_id IN (${placeholders})
-      ORDER BY sort_order ASC, id ASC
-    `).all(...shopIds)
-    for (const row of rows) {
-      const group = result.get(row.shop_id) ?? []
-      group.push(row)
-      result.set(row.shop_id, group)
+    const uniqueIds = [...new Set(shopIds.filter(Boolean))]
+    if (uniqueIds.length === 0) return result
+    for (const chunk of chunkArray(uniqueIds, QUERY_CHUNK_SIZE)) {
+      const placeholders = chunk.map(() => '?').join(',')
+      const rows = prepare(`
+        SELECT ${RECOMMENDATION_SELECT}
+        FROM recommendations
+        WHERE status = 'published' AND shop_id IN (${placeholders})
+        ORDER BY sort_order ASC, id ASC
+      `).all(...chunk)
+      for (const row of rows) {
+        const group = result.get(row.shop_id) ?? []
+        group.push(row)
+        result.set(row.shop_id, group)
+      }
     }
     return result
   }
 
-  /** Site 夯/拉 counts for each recommendation, restricted to published rows. */
   function recommendationVoteCountMap(shopIds) {
     const result = new Map()
-    if (shopIds.length === 0) return result
-    const placeholders = shopIds.map(() => '?').join(',')
-    const rows = prepare(`
-      SELECT rv.recommendation_id,
-             SUM(CASE WHEN rv.value = 1 THEN 1 ELSE 0 END) AS likes,
-             SUM(CASE WHEN rv.value = -1 THEN 1 ELSE 0 END) AS dislikes
-      FROM recommendation_votes rv
-      JOIN recommendations r ON r.id = rv.recommendation_id
-      WHERE r.status = 'published' AND r.shop_id IN (${placeholders})
-      GROUP BY rv.recommendation_id
-    `).all(...shopIds)
-    for (const row of rows) {
-      result.set(row.recommendation_id, { likes: row.likes, dislikes: row.dislikes })
+    const uniqueIds = [...new Set(shopIds.filter(Boolean))]
+    if (uniqueIds.length === 0) return result
+    for (const chunk of chunkArray(uniqueIds, QUERY_CHUNK_SIZE)) {
+      const placeholders = chunk.map(() => '?').join(',')
+      const rows = prepare(`
+        SELECT rv.recommendation_id,
+               SUM(CASE WHEN rv.value = 1 THEN 1 ELSE 0 END) AS likes,
+               SUM(CASE WHEN rv.value = -1 THEN 1 ELSE 0 END) AS dislikes
+        FROM recommendation_votes rv
+        JOIN recommendations r ON r.id = rv.recommendation_id
+        WHERE r.status = 'published' AND r.shop_id IN (${placeholders})
+        GROUP BY rv.recommendation_id
+      `).all(...chunk)
+      for (const row of rows) {
+        result.set(row.recommendation_id, { likes: row.likes, dislikes: row.dislikes })
+      }
     }
     return result
   }
@@ -422,16 +461,15 @@ export function createRepository(dbPath) {
     return cachedRead(cacheKey, () => listItemsUncached(params, viewerId))
   }
 
-  function listItemsUncached(params = {}, viewerId = null) {
+  function listItemsUncached(params = {}) {
     const conditions = []
     const values = []
     const q = String(params.q ?? '').trim()
 
     if (q) {
-      const terms = q.split(/\s+/).filter(Boolean).slice(0, 8)
-      for (const term of terms) {
+      for (const term of splitQueryTerms(q, 8)) {
         conditions.push("search_text LIKE ? ESCAPE '\\'")
-        values.push(`%${escapeLike(term.normalize('NFKC').toLowerCase())}%`)
+        values.push(`%${escapeLike(term)}%`)
       }
     }
     if (params.category && params.category !== 'all') {
@@ -452,7 +490,7 @@ export function createRepository(dbPath) {
     }
 
     const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
-    const sort = SORT_SQL[params.sort] ?? SORT_SQL.default
+    const sort = resolveSort(params.sort)
 
     const total = prepare(`${COUNT_BASE_CTE} SELECT COUNT(*) AS n FROM base ${where}`).get(...values).n
 
@@ -541,7 +579,6 @@ export function createRepository(dbPath) {
   }
 
   function getItemUncached(id, viewerId = null) {
-    // Compatibility: old /place/:id links point at a recommendation row.
     const byRecommendation = prepare(`
       SELECT shop_id FROM recommendations WHERE id = ? AND status = 'published'
     `).get(id)
@@ -655,7 +692,7 @@ export function createRepository(dbPath) {
       WHERE ${relatedConditions.join(' AND ')}
       ORDER BY ${SORT_SQL.default}
       LIMIT 4
-    `).all(...relatedValues).map((row) => toSummary(row))
+    `).all(...relatedValues).map((relRow) => toSummary(relRow))
 
     return {
       item,
@@ -674,13 +711,10 @@ export function createRepository(dbPath) {
 
   function suggestUncached(q, limit = 6) {
     const query = normalizeQuery(q)
-    if (!query) return { suggestions: [] }
+    const terms = splitQueryTerms(query, 8)
+    if (terms.length === 0) return { suggestions: [] }
     const size = Math.min(10, Math.max(1, Number.parseInt(limit, 10) || 6))
     const like = `%${escapeLike(query)}%`
-    // Same AND semantics as /api/items: every whitespace-separated term must
-    // appear. One shop can contribute several dish suggestions, so load more
-    // candidates than the final limit and stop once the response is full.
-    const terms = query.split(/\s+/).filter(Boolean).slice(0, 8)
     const likeClauses = terms.map(() => "search_text LIKE ? ESCAPE '\\'").join(' AND ')
     const candidateLimit = Math.min(60, Math.max(size * 8, 24))
     const rows = prepare(`
@@ -705,8 +739,6 @@ export function createRepository(dbPath) {
       const seen = new Set()
       for (const rec of chosen) {
         if (suggestions.length >= size) break
-        // When the query only names the shop, the fallback list has one entry.
-        // Guard against duplicate recommendation rows just in case.
         if (seen.has(rec.id)) continue
         seen.add(rec.id)
         const name = recommendationName(rec, row.category)
@@ -737,12 +769,15 @@ export function createRepository(dbPath) {
       WHERE status = 'published'
       ORDER BY COALESCE(source_row, 999999) ASC, id ASC
     `).all()
-    const query = normalizeQuery(q)
-    const filtered = query
-      ? rows.filter((row) => normalizeQuery([
-          row.target_label, row.name, row.address, row.avoid_dishes,
-          row.reporter_name, row.feedback, row.extra,
-        ].filter(Boolean).join(' ')).includes(query))
+    const terms = splitQueryTerms(q)
+    const filtered = terms.length > 0
+      ? rows.filter((row) => {
+          const haystack = normalizeQuery([
+            row.target_label, row.name, row.address, row.avoid_dishes,
+            row.reporter_name, row.feedback, row.extra,
+          ].filter(Boolean).join(' '))
+          return terms.every((term) => haystack.includes(term))
+        })
       : rows
     const groups = groupWarnings(filtered)
     return {
@@ -791,15 +826,17 @@ export function createRepository(dbPath) {
       SELECT id, name, kind, cells, rows FROM source_tabs ORDER BY rowid ASC
     `).all().map((row) => ({ ...row }))
     const recommenders = prepare(`
-      SELECT recommender_name AS name, COUNT(*) AS count
-      FROM recommendations
-      WHERE status = 'published'
-        AND recommender_name IS NOT NULL
-        AND TRIM(recommender_name) <> ''
-      GROUP BY recommender_name
+      SELECT r.recommender_name AS name, COUNT(*) AS count
+      FROM recommendations r
+      JOIN shops s ON s.id = r.shop_id
+      WHERE s.status = 'active'
+        AND r.status = 'published'
+        AND r.recommender_name IS NOT NULL
+        AND TRIM(r.recommender_name) <> ''
+      GROUP BY r.recommender_name
       ORDER BY count DESC, name ASC
     `).all().map((row) => ({ ...row }))
-    const warnings = listWarningsInternal('')
+    const warningTotals = prepare(WARNING_TOTALS_SQL).get()
 
     return {
       site: {
@@ -808,13 +845,14 @@ export function createRepository(dbPath) {
         tagline: '深圳本地美食 · 群友共创',
         description: '深圳本地美食检索：推荐、避雷、省钱攻略与区域榜单。',
       },
+      summaryNote: meta.summaryNote,
       totals: {
         items: listableShopCount(),
         shops: totalShopCount(),
         blackOnlyShops: blackOnlyShopCount(),
         recommendations: recommendationCount(),
-        warnings: warnings.totalReports,
-        warningGroups: warnings.totalGroups,
+        warnings: warningTotals?.total_reports ?? 0,
+        warningGroups: warningTotals?.total_groups ?? 0,
         tips: count('SELECT COUNT(*) AS n FROM tips'),
         contributors: contributorCount(),
       },
@@ -872,17 +910,17 @@ export function createRepository(dbPath) {
         SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS shops,
         SUM(CASE WHEN status = 'active' AND recommendation_count = 0 AND report_count > 0 THEN 1 ELSE 0 END) AS black_only,
         SUM(CASE WHEN status = 'active' AND recommendation_count > 0 THEN recommendation_count ELSE 0 END) AS recommendations,
-        SUM(CASE WHEN status = 'active' THEN source_like_count + site_like_count ELSE 0 END) AS likes,
-        SUM(CASE WHEN status = 'active' THEN source_like_count ELSE 0 END) AS source_likes,
-        SUM(CASE WHEN status = 'active' THEN site_like_count ELSE 0 END) AS site_likes,
-        SUM(CASE WHEN status = 'active' THEN site_dislike_count ELSE 0 END) AS site_dislikes,
-        SUM(CASE WHEN status = 'active' THEN checkin_count ELSE 0 END) AS checkins,
-        SUM(CASE WHEN status = 'active' THEN praise_count ELSE 0 END) AS praise,
-        SUM(CASE WHEN status = 'active' THEN criticism_count ELSE 0 END) AS criticism
+        SUM(CASE WHEN status = 'active' AND recommendation_count > 0 THEN source_like_count + site_like_count ELSE 0 END) AS likes,
+        SUM(CASE WHEN status = 'active' AND recommendation_count > 0 THEN source_like_count ELSE 0 END) AS source_likes,
+        SUM(CASE WHEN status = 'active' AND recommendation_count > 0 THEN site_like_count ELSE 0 END) AS site_likes,
+        SUM(CASE WHEN status = 'active' AND recommendation_count > 0 THEN site_dislike_count ELSE 0 END) AS site_dislikes,
+        SUM(CASE WHEN status = 'active' AND recommendation_count > 0 THEN checkin_count ELSE 0 END) AS checkins,
+        SUM(CASE WHEN status = 'active' AND recommendation_count > 0 THEN praise_count ELSE 0 END) AS praise,
+        SUM(CASE WHEN status = 'active' AND recommendation_count > 0 THEN criticism_count ELSE 0 END) AS criticism
       FROM shop_stats
     `).get()
     const categoryRows = categories()
-    const warnings = listWarningsInternal('')
+    const warningTotals = prepare(WARNING_TOTALS_SQL).get()
     const categoryMap = Object.fromEntries(categoryRows.map((row) => [row.key, row.count]))
 
     return {
@@ -897,12 +935,12 @@ export function createRepository(dbPath) {
         entertainment: categoryMap.entertainment ?? 0,
         contributors: contributorCount(),
         tips: count('SELECT COUNT(*) AS n FROM tips'),
-        warnings: warnings.totalReports,
-        warningGroups: warnings.totalGroups,
+        warnings: warningTotals?.total_reports ?? 0,
+        warningGroups: warningTotals?.total_groups ?? 0,
         likes: shopTotals.likes ?? 0,
         sourceLikes: shopTotals.source_likes ?? 0,
         siteLikes: shopTotals.site_likes ?? 0,
-        siteDislikes: shopTotals.site_dislikes ?? 0,
+        siteDislikes: shopTotals.site_dislike_count ?? shopTotals.site_dislikes ?? 0,
         checkins: shopTotals.checkins ?? 0,
         praise: shopTotals.praise ?? 0,
         criticism: shopTotals.criticism ?? 0,
@@ -911,12 +949,14 @@ export function createRepository(dbPath) {
       categories: categoryRows,
       districts: districts(),
       topContributors: prepare(`
-        SELECT recommender_name AS name, COUNT(*) AS count
-        FROM recommendations
-        WHERE status = 'published'
-          AND recommender_name IS NOT NULL
-          AND TRIM(recommender_name) <> ''
-        GROUP BY recommender_name
+        SELECT r.recommender_name AS name, COUNT(*) AS count
+        FROM recommendations r
+        JOIN shops s ON s.id = r.shop_id
+        WHERE s.status = 'active'
+          AND r.status = 'published'
+          AND r.recommender_name IS NOT NULL
+          AND TRIM(r.recommender_name) <> ''
+        GROUP BY r.recommender_name
         ORDER BY count DESC, name ASC
         LIMIT 10
       `).all().map((row) => ({ ...row })),
@@ -950,7 +990,12 @@ export function createRepository(dbPath) {
   }
 
   return {
-    close: () => db.close(),
+    close: () => {
+      statementCache.clear()
+      readCache.clear()
+      db.close()
+    },
+    ping,
     listItems,
     randomItem,
     getItem,

@@ -1,10 +1,10 @@
 /**
- * Turn the extracted Tencent Docs snapshot into the site's SQLite database.
+ * Turn the extracted Tencent Docs snapshot into the site's v1 staging SQLite database.
  *
  * The source file is a read-only snapshot (see database/source/README.md).
  * Running this script again rebuilds database/data/shenzhen-food.sqlite from it.
  */
-import { mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
@@ -19,7 +19,7 @@ const DISTRICT_ORDER = [
   '盐田区', '坪山区', '光明区', '大鹏新区', '深汕合作区', '深圳市外',
 ]
 
-const CATEGORY_INFO = {
+export const CATEGORY_INFO = {
   food: { label: '美食', description: '各区小店、自助、烧烤与市外延伸', sortOrder: 0 },
   drink: { label: '饮品 甜品', description: '按店名 + 品名记录，含价格与点单攻略', sortOrder: 1 },
   snack: { label: '零食饮料', description: '网购为主，带规格、价格和盒友认证', sortOrder: 2 },
@@ -28,7 +28,7 @@ const CATEGORY_INFO = {
 
 // Manual display-label corrections while keeping the raw sheet cell untouched.
 // The source doc still uses the placeholder "x" for the WeChat search tip.
-const TIP_NAME_CORRECTIONS = new Map([
+export const TIP_NAME_CORRECTIONS = new Map([
   ['x', '美团外卖宝藏券'],
 ])
 
@@ -80,15 +80,14 @@ const TAB_KINDS = {
 
 const SECTION_TITLE = /^[一二三四五六七八九十]+、/
 
-/** Read a cell as trimmed text, treating blank strings as empty. */
 function cellText(cell) {
   const value = cell?.v
   if (value === null || value === undefined) return ''
   return String(value).replace(/\u00a0/g, ' ').trim()
 }
 
-/** Case- and punctuation-insensitive key used only for matching source rows. */
-function matchKey(value) {
+/** Case- and punctuation-insensitive key used for matching source & community rows. */
+export function matchKey(value) {
   return String(value ?? '')
     .normalize('NFKC')
     .toLowerCase()
@@ -96,12 +95,12 @@ function matchKey(value) {
 }
 
 /** Lowercase/NFKC text stored for SQL LIKE searches. */
-function searchKey(value) {
+export function searchKey(value) {
   return String(value ?? '').normalize('NFKC').toLowerCase()
 }
 
 function valueAt(sheet, row, col) {
-  return cellText(sheet.rows?.[row]?.[col])
+  return cellText(sheet?.rows?.[row]?.[col])
 }
 
 function rowIsMeaningful(row) {
@@ -122,12 +121,12 @@ function rawRow(row) {
 }
 
 function findSectionIndex(sheet, marker) {
-  return (sheet.rows ?? []).findIndex((row) => cellText(row?.[0]).includes(marker))
+  return (sheet?.rows ?? []).findIndex((row) => cellText(row?.[0]).includes(marker))
 }
 
 function parseCuratorNotes(sheets) {
-  const summary = sheets.find((sheet) => sheet.name === '数据总结')
-  if (!summary) return []
+  const summary = sheets.find((sheet) => sheet?.name === '数据总结')
+  if (!summary || !Array.isArray(summary.rows)) return []
   const notes = []
   const push = (kind, rows) => {
     rows.forEach((payload, index) => {
@@ -179,58 +178,72 @@ function parseCuratorNotes(sheets) {
 }
 
 /**
- * Build the SQLite database from the extracted sheet snapshot.
- * @param {{sourcePath?: string, schemaPath?: string, dbPath?: string}} options
+ * Build the v1 staging SQLite database from the extracted sheet snapshot.
+ * @param {{sourcePath?: string, schemaPath?: string, dbPath?: string, allowMissingTabs?: boolean}} options
  */
 export function buildDatabase(options = {}) {
   const sourcePath = options.sourcePath ?? DEFAULT_SOURCE
   const schemaPath = options.schemaPath ?? DEFAULT_SCHEMA
   const dbPath = options.dbPath ?? DEFAULT_DATABASE
+
+  if (!existsSync(sourcePath)) {
+    throw new Error(`找不到源快照文件：${sourcePath}。请先运行 pnpm fetch:sheet 拉取快照或传入有效的 sourcePath。`)
+  }
   const source = JSON.parse(readFileSync(sourcePath, 'utf8'))
+  const schemaSql = readFileSync(schemaPath, 'utf8')
   const sheets = source.sheets ?? []
-  const byName = new Map(sheets.map((sheet) => [sheet.name, sheet]))
+  const byName = new Map(sheets.map((sheet) => [sheet?.name, sheet]))
 
   if (!byName.has('数据总结') || !byName.has('打卡点赞')) {
     throw new Error('source snapshot is missing expected tabs (数据总结 / 打卡点赞)')
+  }
+  if (!options.allowMissingTabs) {
+    const missingPlaceTabs = PLACE_TAB_ORDER.filter((tabName) => !byName.has(tabName))
+    if (missingPlaceTabs.length > 0) {
+      throw new Error(`source snapshot 缺少必需的内容子表，已中止以防误隐藏：${missingPlaceTabs.join('、')}`)
+    }
   }
 
   mkdirSync(dirname(dbPath), { recursive: true })
   for (const suffix of ['', '-wal', '-shm']) rmSync(`${dbPath}${suffix}`, { force: true })
 
   const db = new DatabaseSync(dbPath)
-  db.exec(readFileSync(schemaPath, 'utf8'))
-
-  const now = new Date().toISOString()
-  const insertMeta = db.prepare('INSERT OR REPLACE INTO app_meta(key, value) VALUES (?, ?)')
-  const insertCategory = db.prepare('INSERT INTO categories(key, label, description, sort_order) VALUES (?, ?, ?, ?)')
-  const insertDistrict = db.prepare('INSERT INTO districts(name, sort_order, kind) VALUES (?, ?, ?)')
-  const insertTab = db.prepare('INSERT INTO source_tabs(id, name, kind, cells, rows) VALUES (?, ?, ?, ?, ?)')
-  const insertPlace = db.prepare(`INSERT INTO places (
-    id, source_tab, source_row, category, district, name, normalized_name, item, address, dishes, price, recommender,
-    notes, good_notes, bad_notes, extra_notes, feedback_count, praise, criticism, likes_sheet, likes_log, likes,
-    checkins, warned, warning_count, search_text, sort_order, raw
-  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-  const insertWarning = db.prepare(`INSERT INTO warnings (
-    id, source_row, name, normalized_name, address, avoid_dishes, reporter, image, feedback, extra, raw
-  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-  const insertTip = db.prepare(`INSERT INTO tips (
-    id, source_row, method, name, icon, example, description, raw
-  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
-  const insertAction = db.prepare(`INSERT INTO actions (
-    id, store, action, district, source_row, matched_place_id, raw
-  ) VALUES (?, ?, ?, ?, ?, ?, ?)`)
-  const insertLikeEntry = db.prepare(`INSERT INTO likes_entries (
-    id, name, normalized_name, district, likes, source_row
-  ) VALUES (?, ?, ?, ?, ?, ?)`)
-  const insertAboutNote = db.prepare('INSERT INTO about_notes(kind, position, payload) VALUES (?, ?, ?)')
-
-  const places = []
-  let sortOrder = 0
+  let inTransaction = false
   let counts
-  const quality = { missingAddress: 0, missingDishOrItem: 0, missingRecommender: 0, unnamedPlaces: 0, duplicateWarningReports: 0 }
-
-  db.exec('BEGIN')
   try {
+    db.exec(schemaSql)
+
+    const now = new Date().toISOString()
+    const insertMeta = db.prepare('INSERT OR REPLACE INTO app_meta(key, value) VALUES (?, ?)')
+    const insertCategory = db.prepare('INSERT INTO categories(key, label, description, sort_order) VALUES (?, ?, ?, ?)')
+    const insertDistrict = db.prepare('INSERT INTO districts(name, sort_order, kind) VALUES (?, ?, ?)')
+    const insertTab = db.prepare('INSERT INTO source_tabs(id, name, kind, cells, rows) VALUES (?, ?, ?, ?, ?)')
+    const insertPlace = db.prepare(`INSERT INTO places (
+      id, source_tab, source_row, category, district, name, normalized_name, item, address, dishes, price, recommender,
+      notes, good_notes, bad_notes, extra_notes, feedback_count, praise, criticism, likes_sheet, likes_log, likes,
+      checkins, warned, warning_count, search_text, sort_order, raw
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    const insertWarning = db.prepare(`INSERT INTO warnings (
+      id, source_row, name, normalized_name, address, avoid_dishes, reporter, image, feedback, extra, raw
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    const insertTip = db.prepare(`INSERT INTO tips (
+      id, source_row, method, name, icon, example, description, raw
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+    const insertAction = db.prepare(`INSERT INTO actions (
+      id, store, action, district, source_row, matched_place_id, raw
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+    const insertLikeEntry = db.prepare(`INSERT INTO likes_entries (
+      id, name, normalized_name, district, likes, source_row
+    ) VALUES (?, ?, ?, ?, ?, ?)`)
+    const insertAboutNote = db.prepare('INSERT INTO about_notes(kind, position, payload) VALUES (?, ?, ?)')
+
+    const places = []
+    let sortOrder = 0
+    const quality = { missingAddress: 0, missingDishOrItem: 0, missingRecommender: 0, unnamedPlaces: 0, duplicateWarningReports: 0 }
+
+    db.exec('BEGIN')
+    inTransaction = true
+
     for (const name of DISTRICT_ORDER) {
       insertDistrict.run(name, DISTRICT_ORDER.indexOf(name), name === '深圳市外' ? 'outside' : name === '深汕合作区' ? 'empty' : 'district')
     }
@@ -363,7 +376,6 @@ export function buildDatabase(options = {}) {
       }
     }
 
-    // Money-saving tips.
     const tipsSheet = byName.get('便宜干饭焚诀')
     const tips = []
     if (tipsSheet) {
@@ -386,7 +398,6 @@ export function buildDatabase(options = {}) {
       }
     }
 
-    // Warning reports.
     const warningsSheet = byName.get('黑榜避雷！！！')
     const warnings = []
     if (warningsSheet) {
@@ -419,7 +430,6 @@ export function buildDatabase(options = {}) {
       }
     }
 
-    // Likes table and registration action log from 打卡点赞.
     const interactionSheet = byName.get('打卡点赞')
     const likesEntries = []
     const actions = []
@@ -456,35 +466,52 @@ export function buildDatabase(options = {}) {
       }
     }
 
-    // Attach sheet-like counts to matching places. The right-hand table carries
-    // an explicit district; fall back to a unique name match when it is absent.
+    // Store lists per (name, district) so duplicates in the same district are
+    // treated as ambiguous instead of silently overwritten by the last row.
     const byNameAndDistrict = new Map()
     const byNormalizedName = new Map()
     for (const place of places) {
       const key = place.normalizedName
+      if (!key) continue
       const list = byNormalizedName.get(key) ?? []
       list.push(place)
       byNormalizedName.set(key, list)
-      byNameAndDistrict.set(`${key}|${place.district ?? ''}`, place)
+      const districtKey = `${key}|${place.district ?? ''}`
+      const districtList = byNameAndDistrict.get(districtKey) ?? []
+      districtList.push(place)
+      byNameAndDistrict.set(districtKey, districtList)
     }
 
     const likesSheetByPlace = new Map()
     for (const entry of likesEntries) {
+      if (!entry.normalizedName) continue
       const withDistrict = entry.district
-        ? byNameAndDistrict.get(`${entry.normalizedName}|${entry.district}`)
-        : null
-      const matches = withDistrict ? [withDistrict] : (byNormalizedName.get(entry.normalizedName) ?? [])
+        ? (byNameAndDistrict.get(`${entry.normalizedName}|${entry.district}`) ?? [])
+        : []
+      let matches
+      if (withDistrict.length === 1) {
+        matches = withDistrict
+      } else if (withDistrict.length > 1) {
+        matches = []
+      } else if (!entry.district) {
+        matches = byNormalizedName.get(entry.normalizedName) ?? []
+      } else {
+        matches = (byNormalizedName.get(entry.normalizedName) ?? []).filter((place) => !place.district)
+      }
       if (matches.length === 1) {
         likesSheetByPlace.set(matches[0].id, (likesSheetByPlace.get(matches[0].id) ?? 0) + entry.likes)
       }
     }
 
     const actionCounts = new Map()
+    const updateActionMatch = db.prepare('UPDATE actions SET matched_place_id = ? WHERE id = ?')
     for (const action of actions) {
       const key = matchKey(action.store)
+      if (!key) continue
       let candidates = byNormalizedName.get(key) ?? []
       if (candidates.length === 0) {
         for (const [placeKey, list] of byNormalizedName) {
+          if (!placeKey) continue
           if (placeKey.includes(key) || key.includes(placeKey)) candidates = candidates.concat(list)
         }
       }
@@ -494,11 +521,11 @@ export function buildDatabase(options = {}) {
       }
       const matched = candidates.length === 1 ? candidates[0] : null
       if (matched) {
-        const counts = actionCounts.get(matched.id) ?? { likes: 0, checkins: 0 }
-        if (action.action.includes('点赞')) counts.likes += 1
-        if (action.action.includes('打卡')) counts.checkins += 1
-        actionCounts.set(matched.id, counts)
-        db.prepare('UPDATE actions SET matched_place_id = ? WHERE id = ?').run(matched.id, action.id)
+        const countsForPlace = actionCounts.get(matched.id) ?? { likes: 0, checkins: 0 }
+        if (action.action.includes('点赞')) countsForPlace.likes += 1
+        if (action.action.includes('打卡')) countsForPlace.checkins += 1
+        actionCounts.set(matched.id, countsForPlace)
+        updateActionMatch.run(matched.id, action.id)
       }
     }
 
@@ -506,6 +533,7 @@ export function buildDatabase(options = {}) {
 
     const warningCounts = new Map()
     for (const warning of warnings) {
+      if (!warning.normalizedName) continue
       warningCounts.set(warning.normalizedName, (warningCounts.get(warning.normalizedName) ?? 0) + 1)
     }
 
@@ -515,20 +543,29 @@ export function buildDatabase(options = {}) {
     for (const place of places) {
       const key = place.normalizedName
       const likesSheet = likesSheetByPlace.get(place.id) ?? 0
-      const counts = actionCounts.get(place.id) ?? { likes: 0, checkins: 0 }
-      const warningCount = warningCounts.get(key) ?? 0
-      updatePlace.run(likesSheet, counts.likes, likesSheet + counts.likes, counts.checkins, warningCount > 0 ? 1 : 0, warningCount, place.id)
+      const countsForPlace = actionCounts.get(place.id) ?? { likes: 0, checkins: 0 }
+      const warningCount = key ? (warningCounts.get(key) ?? 0) : 0
+      updatePlace.run(
+        likesSheet,
+        countsForPlace.likes,
+        likesSheet + countsForPlace.likes,
+        countsForPlace.checkins,
+        warningCount > 0 ? 1 : 0,
+        warningCount,
+        place.id,
+      )
       place.likes_sheet = likesSheet
-      place.likes_log = counts.likes
-      place.likes = likesSheet + counts.likes
-      place.checkins = counts.checkins
+      place.likes_log = countsForPlace.likes
+      place.likes = likesSheet + countsForPlace.likes
+      place.checkins = countsForPlace.checkins
       place.warned = warningCount > 0 ? 1 : 0
       place.warning_count = warningCount
     }
 
     insertMeta.run('quality_json', JSON.stringify(quality))
 
-    for (const note of parseCuratorNotes(sheets)) {
+    const curatorNotes = parseCuratorNotes(sheets)
+    for (const note of curatorNotes) {
       insertAboutNote.run(note.kind, note.position, note.payload)
     }
 
@@ -538,16 +575,19 @@ export function buildDatabase(options = {}) {
       tips: tips.length,
       actions: actions.length,
       likesEntries: likesEntries.length,
-      notes: parseCuratorNotes(sheets).length,
+      notes: curatorNotes.length,
     }
     db.exec('COMMIT')
+    inTransaction = false
   } catch (error) {
-    db.exec('ROLLBACK')
-    db.close()
+    if (inTransaction) {
+      try { db.exec('ROLLBACK') } catch { /* ignore */ }
+    }
     throw error
+  } finally {
+    try { db.close() } catch { /* ignore */ }
   }
 
-  db.close()
   return counts
 }
 

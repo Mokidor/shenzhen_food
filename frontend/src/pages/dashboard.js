@@ -72,12 +72,14 @@ function contributorsCard(stats) {
   const max = Math.max(...items.map((item) => item.count), 1)
   return h('section', { class: 'dash-card' },
     h('div', { class: 'dash-head' }, h('h2', {}, '主要贡献人'), h('span', { class: 'dash-sub' }, `共 ${formatNumber(stats.totals.contributors)} 位`)),
-    h('div', { class: 'bar-list' },
-      ...items.map((item, index) => h('div', { class: 'rank-row' },
-        h('span', { class: 'rank-number' }, String(index + 1).padStart(2, '0')),
-        barRow({ label: item.name, value: item.count, max, suffix: ' 条' }),
-      )),
-    ),
+    items.length === 0
+      ? h('p', { class: 'dash-empty' }, '还没有贡献人记录。')
+      : h('div', { class: 'bar-list' },
+        ...items.map((item, index) => h('div', { class: 'rank-row' },
+          h('span', { class: 'rank-number' }, String(index + 1).padStart(2, '0')),
+          barRow({ label: item.name, value: item.count, max, suffix: ' 条' }),
+        )),
+      ),
   )
 }
 
@@ -85,22 +87,24 @@ function topLikedCard(stats) {
   const items = stats.topLiked ?? []
   return h('section', { class: 'dash-card' },
     h('div', { class: 'dash-head' }, h('h2', {}, '群友人气榜'), h('span', { class: 'dash-sub' }, '按夯 / 拉 / 反馈')),
-    h('div', { class: 'ranked-list' },
-      ...items.map((item, index) => {
-        const feedback = feedbackTotals(item)
-        return h('a', { class: 'ranked-item', href: `/place/${encodeURIComponent(item.id)}` },
-          h('span', { class: 'rank-number' }, String(index + 1).padStart(2, '0')),
-          h('span', { class: 'ranked-main' },
-            h('strong', {}, item.name),
-            h('small', {}, [item.district, item.category === 'drink' || item.category === 'snack' ? item.item : item.dishes].filter(Boolean).join(' · ')),
-          ),
-          h('span', { class: 'ranked-stats' },
-            feedback.positive > 0 ? h('span', {}, `夯 ${formatNumber(feedback.positive)}`) : null,
-            feedback.negative > 0 ? h('span', {}, `拉 ${formatNumber(feedback.negative)}`) : null,
-          ),
-        )
-      }),
-    ),
+    items.length === 0
+      ? h('p', { class: 'dash-empty' }, '还没有人气排行记录。')
+      : h('div', { class: 'ranked-list' },
+        ...items.map((item, index) => {
+          const feedback = feedbackTotals(item)
+          return h('a', { class: 'ranked-item', href: `/place/${encodeURIComponent(item.id)}` },
+            h('span', { class: 'rank-number' }, String(index + 1).padStart(2, '0')),
+            h('span', { class: 'ranked-main' },
+              h('strong', {}, item.name),
+              h('small', {}, [item.district, item.category === 'drink' || item.category === 'snack' ? item.item : item.dishes].filter(Boolean).join(' · ')),
+            ),
+            h('span', { class: 'ranked-stats' },
+              feedback.positive > 0 ? h('span', {}, `夯 ${formatNumber(feedback.positive)}`) : null,
+              feedback.negative > 0 ? h('span', {}, `拉 ${formatNumber(feedback.negative)}`) : null,
+            ),
+          )
+        }),
+      ),
   )
 }
 
@@ -149,7 +153,7 @@ export function render(container, ctx) {
     h('header', { class: 'subpage-head' },
       h('p', { class: 'eyebrow' }, '数据看板'),
       h('h1', {}, '这张表长什么样'),
-      h('p', { class: 'page-lead' }, '把 20 个子表里的记录放在一起数一遍：谁在推荐、哪里店最多、大家都在踩什么坑。'),
+      h('p', { class: 'page-lead' }, '把各个子表里的记录放在一起数一遍：谁在推荐、哪里店最多、大家都在踩什么坑。'),
     ),
     content,
   )
@@ -159,12 +163,16 @@ export function render(container, ctx) {
     try {
       const stats = await api.stats({ signal: ctx.signal })
       if (ctx.signal.aborted) return
+      const totals = stats.totals ?? {}
+      const totalFeedback = feedbackTotals(totals)
+      const sourcePositive = Number(totals.praise ?? 0) + Number(totals.sourceLikes ?? 0)
+      const sitePositive = Number(totals.siteLikes ?? 0)
       setChildren(content,
         h('div', { class: 'kpi-grid' },
-          kpiCard({ label: '收录店铺', value: stats.totals.places, hint: `${formatNumber(stats.totals.recommendations)} 条推荐归并`, iconName: 'store', tone: 'brand' }),
-          kpiCard({ label: '群友贡献人', value: stats.totals.contributors, hint: '按推荐人去重', iconName: 'users' }),
-          kpiCard({ label: '群友夯', value: stats.totals.praise + stats.totals.sourceLikes + stats.totals.siteLikes, hint: `原表 ${formatNumber(stats.totals.praise + stats.totals.sourceLikes)} + 网站 ${formatNumber(stats.totals.siteLikes)}`, iconName: 'thumbsUp', tone: 'good' }),
-          kpiCard({ label: '避雷记录', value: stats.totals.warnings, hint: `${formatNumber(stats.totals.warningGroups)} 组`, iconName: 'alert', tone: 'danger' }),
+          kpiCard({ label: '收录店铺', value: totals.places, hint: `${formatNumber(totals.recommendations)} 条推荐归并`, iconName: 'store', tone: 'brand' }),
+          kpiCard({ label: '群友贡献人', value: totals.contributors, hint: '按推荐人去重', iconName: 'users' }),
+          kpiCard({ label: '群友夯', value: totalFeedback.positive, hint: `原表 ${formatNumber(sourcePositive)} + 网站 ${formatNumber(sitePositive)}`, iconName: 'thumbsUp', tone: 'good' }),
+          kpiCard({ label: '避雷记录', value: totals.warnings, hint: `${formatNumber(totals.warningGroups)} 组`, iconName: 'alert', tone: 'danger' }),
         ),
         h('div', { class: 'dashboard-grid' },
           districtCard(stats),

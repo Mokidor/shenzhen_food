@@ -2,12 +2,16 @@
  * Create a consistent online backup of the runtime database.
  *
  * Uses SQLite's VACUUM INTO (works with WAL and a live server). Backups are
- * named with a UTC timestamp and old matching files are pruned by age.
+ * written to a unique temporary file, verified with PRAGMA integrity_check,
+ * atomically renamed into place, and old matching files are pruned by age.
  */
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
+
+import { parseFlag, parseNonNegativeInt } from '../lib/cli-args.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const DEFAULT_DB = resolve(HERE, '../data/szms.sqlite')
@@ -54,25 +58,39 @@ function pruneBackups(backupDir, keepDays, keepPath) {
 export function backupDatabase(options = {}) {
   const dbPath = resolve(options.dbPath ?? process.env.SZMS_DB_PATH ?? DEFAULT_DB)
   const backupDir = resolve(options.backupDir ?? process.env.SZMS_BACKUP_DIR ?? DEFAULT_BACKUP_DIR)
-  const keepDays = options.keepDays ?? 30
+  const envKeepDays = parseNonNegativeInt(process.env.SZMS_BACKUP_KEEP_DAYS, 'SZMS_BACKUP_KEEP_DAYS', 30)
+  const keepDays = options.keepDays !== undefined
+    ? parseNonNegativeInt(options.keepDays, 'keepDays', 30)
+    : envKeepDays
+
   if (!existsSync(dbPath)) throw new Error(`数据库不存在：${dbPath}`)
   mkdirSync(backupDir, { recursive: true })
   const target = nextBackupPath(backupDir)
+  const tempPath = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
 
-  const db = new DatabaseSync(dbPath)
   try {
-    db.exec('PRAGMA busy_timeout = 10000')
-    db.exec(`VACUUM INTO '${target.replace(/'/g, "''")}'`)
-  } finally {
-    db.close()
-  }
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec('PRAGMA busy_timeout = 10000')
+      db.exec(`VACUUM INTO '${tempPath.replace(/'/g, "''")}'`)
+    } finally {
+      db.close()
+    }
 
-  const check = new DatabaseSync(target, { readOnly: true })
-  try {
-    const integrity = check.prepare('PRAGMA integrity_check').get()?.integrity_check
-    if (integrity !== 'ok') throw new Error(`备份完整性检查失败：${integrity}`)
-  } finally {
-    check.close()
+    const check = new DatabaseSync(tempPath, { readOnly: true })
+    try {
+      const integrity = check.prepare('PRAGMA integrity_check').get()?.integrity_check
+      if (integrity !== 'ok') throw new Error(`备份完整性检查失败：${integrity}`)
+    } finally {
+      check.close()
+    }
+
+    renameSync(tempPath, target)
+  } catch (error) {
+    for (const suffix of ['', '-wal', '-shm']) {
+      rmSync(`${tempPath}${suffix}`, { force: true })
+    }
+    throw error
   }
 
   const removed = pruneBackups(backupDir, keepDays, target)
@@ -82,14 +100,13 @@ export function backupDatabase(options = {}) {
 
 const invokedDirectly = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 if (invokedDirectly) {
-  const arg = (name, fallback) => {
-    const index = process.argv.indexOf(name)
-    return index >= 0 ? process.argv[index + 1] ?? fallback : fallback
-  }
+  const argv = process.argv.slice(2)
+  const defaultKeepDays = process.env.SZMS_BACKUP_KEEP_DAYS ?? '30'
+  const keepDays = parseNonNegativeInt(parseFlag(argv, '--keep-days', defaultKeepDays), '--keep-days', 30)
   const result = backupDatabase({
-    dbPath: arg('--db', process.env.SZMS_DB_PATH ?? DEFAULT_DB),
-    backupDir: arg('--dir', process.env.SZMS_BACKUP_DIR ?? DEFAULT_BACKUP_DIR),
-    keepDays: Number.parseInt(arg('--keep-days', '30'), 10),
+    dbPath: parseFlag(argv, '--db', process.env.SZMS_DB_PATH ?? DEFAULT_DB),
+    backupDir: parseFlag(argv, '--dir', process.env.SZMS_BACKUP_DIR ?? DEFAULT_BACKUP_DIR),
+    keepDays,
   })
   console.log(`备份完成：${result.path}`)
   console.log(`大小：${(result.bytes / 1024).toFixed(1)} KB；旧备份清理：${result.removed.length} 个`)
