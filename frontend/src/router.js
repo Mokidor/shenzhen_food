@@ -2,6 +2,7 @@ import { prefersReducedMotion } from './lib/dom.js'
 
 const ROUTES = [
   { name: 'home', pattern: /^\/$/, load: () => import('./pages/home.js'), title: '深圳焚诀 · 深圳本地美食检索' },
+  { name: 'districts', pattern: /^\/districts\/?$/, load: () => import('./pages/districts.js'), title: '区域分布 · 深圳焚诀' },
   { name: 'explore', pattern: /^\/explore\/?$/, load: () => import('./pages/explore.js'), title: '美食检索 · 深圳焚诀' },
   { name: 'place', pattern: /^\/place\/([^/]+)\/?$/, load: () => import('./pages/place.js'), title: '店铺详情 · 深圳焚诀', param: 'id' },
   { name: 'warnings', pattern: /^\/warnings\/?$/, load: () => import('./pages/warnings.js'), title: '避雷榜 · 深圳焚诀' },

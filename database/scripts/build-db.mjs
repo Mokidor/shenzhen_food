@@ -9,51 +9,22 @@ import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 
+import {
+  CATEGORY_INFO,
+  DISTRICT_ORDER,
+  matchKey,
+  PLACE_TAB_ORDER,
+  PLACE_TABS,
+  searchKey,
+  TIP_NAME_CORRECTIONS,
+} from '../lib/sheet-normalize.mjs'
+
+export { CATEGORY_INFO, matchKey, searchKey, TIP_NAME_CORRECTIONS }
+
 const HERE = dirname(fileURLToPath(import.meta.url))
 const DEFAULT_SOURCE = resolve(HERE, '../source/sheet-data.json')
 const DEFAULT_SCHEMA = resolve(HERE, '../schema.sql')
 const DEFAULT_DATABASE = resolve(HERE, '../data/shenzhen-food.sqlite')
-
-const DISTRICT_ORDER = [
-  '福田区', '罗湖区', '南山区', '宝安区', '龙岗区', '龙华区',
-  '盐田区', '坪山区', '光明区', '大鹏新区', '深汕合作区', '深圳市外',
-]
-
-export const CATEGORY_INFO = {
-  food: { label: '美食', description: '各区小店、自助、烧烤与市外延伸', sortOrder: 0 },
-  drink: { label: '饮品 甜品', description: '按店名 + 品名记录，含价格与点单攻略', sortOrder: 1 },
-  snack: { label: '零食饮料', description: '网购为主，带规格、价格和盒友认证', sortOrder: 2 },
-  entertainment: { label: '休闲娱乐', description: '按摩、足疗等非吃饭去处', sortOrder: 3 },
-}
-
-// Manual display-label corrections while keeping the raw sheet cell untouched.
-// The source doc still uses the placeholder "x" for the WeChat search tip.
-export const TIP_NAME_CORRECTIONS = new Map([
-  ['x', '美团外卖宝藏券'],
-])
-
-const PLACE_TABS = {
-  福田区: { category: 'food', district: '福田区', headerRow: 0 },
-  罗湖区: { category: 'food', district: '罗湖区', headerRow: 0 },
-  南山区: { category: 'food', district: '南山区', headerRow: 0 },
-  宝安区: { category: 'food', district: '宝安区', headerRow: 0 },
-  龙岗区: { category: 'food', district: '龙岗区', headerRow: 0 },
-  龙华区: { category: 'food', district: '龙华区', headerRow: 0 },
-  盐田区: { category: 'food', district: '盐田区', headerRow: 0 },
-  坪山区: { category: 'food', district: '坪山区', headerRow: 0 },
-  光明区: { category: 'food', district: '光明区', headerRow: 0 },
-  大鹏新区: { category: 'food', district: '大鹏新区', headerRow: 0 },
-  深圳市外: { category: 'food', district: '深圳市外', headerRow: 0 },
-  休闲娱乐: { category: 'entertainment', district: null, headerRow: 0 },
-  '饮品 甜品': { category: 'drink', district: null, headerRow: 1 },
-  零食饮料: { category: 'snack', district: null, headerRow: 1 },
-}
-
-const PLACE_TAB_ORDER = [
-  '福田区', '罗湖区', '南山区', '宝安区', '龙岗区', '龙华区',
-  '盐田区', '坪山区', '光明区', '大鹏新区', '深圳市外',
-  '饮品 甜品', '零食饮料', '休闲娱乐',
-]
 
 const TAB_KINDS = {
   '总览': 'overview',
@@ -84,19 +55,6 @@ function cellText(cell) {
   const value = cell?.v
   if (value === null || value === undefined) return ''
   return String(value).replace(/\u00a0/g, ' ').trim()
-}
-
-/** Case- and punctuation-insensitive key used for matching source & community rows. */
-export function matchKey(value) {
-  return String(value ?? '')
-    .normalize('NFKC')
-    .toLowerCase()
-    .replace(/[\s·•.,，。;；:：'"“”‘’()（）[\]【】\-_—/\\]/g, '')
-}
-
-/** Lowercase/NFKC text stored for SQL LIKE searches. */
-export function searchKey(value) {
-  return String(value ?? '').normalize('NFKC').toLowerCase()
 }
 
 function valueAt(sheet, row, col) {
@@ -376,6 +334,7 @@ export function buildDatabase(options = {}) {
       }
     }
 
+    // Money-saving tips (with upstream TIP_NAME_CORRECTIONS; raw preserves original value).
     const tipsSheet = byName.get('便宜干饭焚诀')
     const tips = []
     if (tipsSheet) {
@@ -398,6 +357,7 @@ export function buildDatabase(options = {}) {
       }
     }
 
+    // Warning reports.
     const warningsSheet = byName.get('黑榜避雷！！！')
     const warnings = []
     if (warningsSheet) {
@@ -430,6 +390,7 @@ export function buildDatabase(options = {}) {
       }
     }
 
+    // Likes table and registration action log from 打卡点赞.
     const interactionSheet = byName.get('打卡点赞')
     const likesEntries = []
     const actions = []
@@ -466,8 +427,8 @@ export function buildDatabase(options = {}) {
       }
     }
 
-    // Store lists per (name, district) so duplicates in the same district are
-    // treated as ambiguous instead of silently overwritten by the last row.
+    // Attach sheet-like counts to matching places; keep lists per (name, district)
+    // so duplicates in the same district are recognized as ambiguous.
     const byNameAndDistrict = new Map()
     const byNormalizedName = new Map()
     for (const place of places) {

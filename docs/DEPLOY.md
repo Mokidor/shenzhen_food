@@ -1,5 +1,7 @@
 # 部署：Docker Compose + 宿主机 Caddy
 
+> **需要无服务器部署？** 本项目同时支持 **Cloudflare Workers / Pages + D1 + R2**（零第三方依赖），完整步骤见 [docs/CLOUDFLARE.md](CLOUDFLARE.md)。
+>
 > **宿主机必须有 Caddy（或等价反向代理）。** [docker-compose.yml](../docker-compose.yml) 只启动 Node 应用，不包含 Caddy，也不处理域名解析和 TLS 证书。Compose 只把应用发布到宿主机 `127.0.0.1:43118`，由宿主机 Caddy 对外提供 `https://szms.agentloom.cn`。
 
 ## 拓扑
@@ -37,7 +39,7 @@ szms.agentloom.cn {
 - 宿主机正在运行的 Caddy，监听 80/443；
 - 域名 A/AAAA 记录指向宿主机（DNS 生效后 Caddy 才能签出证书）；
 - `docker compose` 使用的项目目录中有 `docker-compose.yml`、源代码、数据库目录和备份目录；
-- 数据目录 `database/data`、`database/backups` 对容器 UID `1000` 可读写（与 Compose 中的 `user: "1000:1000"` 对应）。
+- 数据目录 `database/data`、`database/backups`、`database/source` 对容器 UID `1000` 可读写（与 Compose 中的 `user: "1000:1000"` 对应）。
 
 Caddy 不在 `docker-compose.yml` 中：如果你把 Caddy 也放进另一个 Compose 项目，就需要使用 Compose 网络里的服务名访问应用，而不是本文件的 `127.0.0.1` 方案。
 
@@ -78,13 +80,20 @@ docker compose up -d
 
 **不要同时运行两个应用实例写同一个 SQLite 文件。**
 
-## 数据持久化与源更新
+## 数据持久化、旧库升级与源更新
 
 - 运行库是宿主机持久目录里的单个 SQLite 文件；建议通过 `SZMS_DB_PATH` 指向代码目录之外的独立数据目录，避免代码更新时误删。
 - 运行库使用 WAL；服务内默认每 24 小时做一次在线备份（`SZMS_BACKUP_INTERVAL_HOURS`，设为 `0` 关闭；备份目录 `SZMS_BACKUP_DIR`）。服务内备份依赖容器存活，宿主级定时备份更稳。
 - 手动备份：`pnpm backup:db`（`VACUUM INTO` + 完整性检查 + 保留期清理）。
-- 更新源数据：`pnpm sync:db`。它默认先备份，再增量 upsert 源店铺/推荐/报告；消失的源行标记 `hidden`，社区表和用户内容保留。`pnpm build:db` 只用于全新空库，有管理员/用户数据的库会被保护逻辑拒绝。
-- 升级代码引入新表时，建议先停服务，在容器里跑完迁移再启动，避免旧进程仍按旧表结构工作。当前按需执行的迁移/初始化脚本包括 `migrate-votes.mjs`、`migrate-reviews.mjs`、`migrate-wechat.mjs`、`migrate-source-reviews.mjs`；原表追评还要用 `approve-source-commenters.mjs` 批准昵称（可用 `--no-backup` 跳过额外备份）。
+- **已有旧版 VPS 库升级（必读）**：`backend/src/server.mjs` 启动时会自动校验全部 25 张表与 `shop_stats` 关键列（如 `site_checkin_count`、`legacy_like_count`）；若旧库未迁移会直接报错并拒绝启动，防止运行期 API 报 500。升级代码引入新表时，先停服务，运行一键幂等迁移（默认先自动备份）再启动：
+  ```bash
+  docker compose stop szms
+  docker compose run --rm szms node database/scripts/migrate-all.mjs
+  docker compose up -d
+  ```
+  也可按需单独执行 `migrate-votes.mjs`（含 `guest_recommendation_votes`/`shop_checkins`/`shop_stats` 升级）、`migrate-reviews.mjs`、`migrate-wechat.mjs`、`migrate-source-reviews.mjs`；原表追评还要用 `approve-source-commenters.mjs` 批准昵称（可用 `--no-backup` 跳过额外备份）。
+- 更新源数据：`pnpm sync:db`。它默认先备份，再增量 upsert 源店铺/推荐/报告；消失的源行标记 `hidden`，源表恢复时自动复活（仅保留 `merged` 状态），社区/游客表和用户内容完整保留。`pnpm build:db` 只用于全新空库，有管理员/用户/游客数据的库会被保护逻辑拒绝。
+- 可选定时自动同步腾讯文档：Node 服务默认关闭自动轮询（`SZMS_SYNC_INTERVAL_HOURS=0`）；如需开启，可在宿主机 `.env` 显式设置 `SZMS_SYNC_INTERVAL_HOURS=6` 并重启容器（内容未变不写库；有变更时先自动备份再增量同步）。同时强烈建议在 `.env` 配置强随机 `SZMS_GUEST_SECRET` 用于签名游客 Cookie。
 - 如果宿主机没有 Node/pnpm，可通过 Compose 运行同等脚本：`docker compose run --rm szms node database/scripts/fetch-sheet.mjs`、`docker compose run --rm szms node database/scripts/import-source.mjs`、`docker compose run --rm szms node database/scripts/backup-db.mjs`。原表追评示例：`docker compose run --rm szms node database/scripts/migrate-source-reviews.mjs`，再 `docker compose run --rm szms node database/scripts/approve-source-commenters.mjs 星野 火鸡味锅巴`（昵称按管理员确认的名单替换）；源昵称和已有账号不同名时加 `--alias 牛蛙刺身=牛蛙`。
 
 ## 排障

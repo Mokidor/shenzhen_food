@@ -77,6 +77,7 @@ export const api = {
     method: 'POST',
     body: { value },
   }),
+  checkinShop: (shopId, options) => request(`/api/shops/${encodeURIComponent(shopId)}/checkin`, { ...options, method: 'POST' }),
   saveReview: (shopId, content, options) => request(`/api/shops/${encodeURIComponent(shopId)}/review`, { ...options, method: 'POST', body: { content } }),
   withdrawReview: (shopId, options) => request(`/api/shops/${encodeURIComponent(shopId)}/review/withdraw`, { ...options, method: 'POST', body: {} }),
   adminReviews: (options) => request('/api/admin/reviews', options),
@@ -91,4 +92,10 @@ export const api = {
     body: {},
   }),
   adminUpdateUserRole: (userId, role, options) => request(`/api/admin/users/${encodeURIComponent(userId)}/role`, { ...options, method: 'POST', body: { role } }),
+  adminSyncStatus: (options) => request('/api/admin/sync', options),
+  adminTriggerSync: (payload, options) => request('/api/admin/sync', {
+    ...options,
+    method: 'POST',
+    ...(payload !== undefined ? { body: payload } : {}),
+  }),
 }

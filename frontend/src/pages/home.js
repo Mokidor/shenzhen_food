@@ -123,12 +123,16 @@ function sectionHead({ id, title, description, action }) {
 
 function districtSection(meta) {
   const districts = meta.districts ?? []
+  const actions = h('div', { class: 'district-board-actions' },
+    h('a', { class: 'text-link', href: '/districts' }, '进入区域分布', icon('arrowRight', 14)),
+    h('a', { class: 'text-link text-link--muted', href: '/explore' }, '浏览全部', icon('arrowRight', 14)),
+  )
   return h('section', { class: 'home-section', 'aria-labelledby': 'districts-title' },
     sectionHead({
       id: 'districts-title',
       title: '按区域逛',
       description: '从福田到深汕，每个区收录了多少家好店，一眼看清。',
-      action: h('a', { class: 'text-link', href: '/explore' }, '浏览全部', icon('arrowRight', 14)),
+      action: actions,
     }),
     h('div', { class: 'district-grid' },
       ...districts.map((district, index) => h('a', {

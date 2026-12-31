@@ -22,14 +22,18 @@ const ANCHOR = hasLiveSnapshot
       multiShopName: '瑞幸咖啡',
       multiDishOne: '葡萄冰萃美式',
       multiDishTwo: '茉莉花香拿铁',
+      multiDishThree: '小黄油美式',
       blackOnlyName: '阿文螺蛳粉（宝安坪洲店）',
+      blackOnlyQuery: '阿文',
     }
   : {
       shopName: '测试牛腩饭店',
       multiShopName: '一点点',
       multiDishOne: '招牌四季春',
       multiDishTwo: '波霸奶茶',
+      multiDishThree: null,
       blackOnlyName: '测试踩雷螺蛳粉（坪洲店）',
+      blackOnlyQuery: '测试踩雷螺蛳粉',
     }
 
 let server
@@ -79,7 +83,13 @@ before(async () => {
     store.close()
   }
 
-  server = createServer({ dbPath, frontendDir, wechatClient: fakeWechat })
+  server = createServer({
+    dbPath,
+    frontendDir,
+    wechatClient: fakeWechat,
+    guestSecret: 'test-community-hmac-secret-0123456789abcdef',
+    guestRateLimits: { mintLimit: 2, mintWindowMs: 60_000, writeLimit: 30, writeWindowMs: 60_000 },
+  })
   await new Promise((resolve, reject) => {
     server.once('error', reject)
     server.listen(0, '127.0.0.1', resolve)
@@ -190,9 +200,25 @@ test('invite-code login, me, logout and malformed JSON body protection', async (
 })
 
 test('admin-only user creation, expiry accuracy, and login-code reset', async () => {
-  assert.equal((await call('/api/admin/users', { method: 'POST', body: { displayName: '无权限', role: 'member' } })).response.status, 401)
-  assert.equal((await call('/api/admin/users', { method: 'POST', cookie: memberCookie, body: { displayName: '无权限', role: 'member' } })).response.status, 403)
-  assert.equal((await call('/api/admin/users', { method: 'POST', cookie: adminCookie, body: { displayName: { bad: true }, role: 'member' } })).response.status, 400)
+  const anonymous = await call('/api/admin/users', {
+    method: 'POST',
+    body: { displayName: '无权限', role: 'member' },
+  })
+  assert.equal(anonymous.response.status, 401)
+
+  const denied = await call('/api/admin/users', {
+    method: 'POST',
+    cookie: memberCookie,
+    body: { displayName: '无权限', role: 'member' },
+  })
+  assert.equal(denied.response.status, 403)
+
+  const objName = await call('/api/admin/users', {
+    method: 'POST',
+    cookie: adminCookie,
+    body: { displayName: { bad: true }, role: 'member' },
+  })
+  assert.equal(objName.response.status, 400)
 
   const created = await call('/api/admin/users', {
     method: 'POST',
@@ -206,6 +232,7 @@ test('admin-only user creation, expiry accuracy, and login-code reset', async ()
   const newCookie = await login(created.body.inviteCode)
   const me = await call('/api/auth/me', { cookie: newCookie })
   assert.equal(me.body.user.displayName, '新审核员')
+  assert.equal(me.body.user.role, 'reviewer')
 
   const targetId = created.body.user.id
   const resetPath = `/api/admin/users/${encodeURIComponent(targetId)}/login-code`
@@ -213,9 +240,16 @@ test('admin-only user creation, expiry accuracy, and login-code reset', async ()
   assert.equal((await call(resetPath, { method: 'POST', cookie: memberCookie, body: {} })).response.status, 403)
   const reset = await call(resetPath, { method: 'POST', cookie: adminCookie, body: {} })
   assert.equal(reset.response.status, 200)
+  assert.equal(reset.body.user.id, targetId)
+  assert.ok(reset.body.inviteCode)
   assert.notEqual(reset.body.inviteCode, created.body.inviteCode)
-  assert.equal((await call('/api/auth/login', { method: 'POST', body: { code: created.body.inviteCode } })).response.status, 401)
 
+  assert.equal((await call('/api/auth/login', { method: 'POST', body: { code: created.body.inviteCode } })).response.status, 401)
+  const resetCookie = await login(reset.body.inviteCode)
+  assert.equal((await call('/api/auth/me', { cookie: resetCookie })).body.user.displayName, '新审核员')
+  assert.equal((await call('/api/auth/me', { cookie: newCookie })).body.user.displayName, '新审核员')
+
+  // Mark one invite expired directly in DB and verify /api/admin/users reports active: false and login fails.
   const expCreated = await call('/api/admin/users', {
     method: 'POST',
     cookie: adminCookie,
@@ -230,6 +264,9 @@ test('admin-only user creation, expiry accuracy, and login-code reset', async ()
   const users = await call('/api/admin/users', { cookie: adminCookie })
   assert.equal(users.response.status, 200)
   assert.ok(users.body.users.every((user) => !('code' in user)))
+  const resetUser = users.body.users.find((user) => user.id === targetId)
+  assert.equal(resetUser.invite.label, '管理员重置登录码')
+  assert.equal(resetUser.invite.active, true)
   const expUser = users.body.users.find((u) => u.id === expCreated.body.user.id)
   assert.equal(expUser.invite.active, false)
 })
@@ -285,14 +322,16 @@ test('member new shop submission validates district/scope, prevents matchKey dup
   assert.equal(dupReview.body.error.code, 'duplicate_shop')
 })
 
-test('reviewers and admins can both review their own submissions', async () => {
+test('reviewers and admins can both review their own submissions (upstream d038e1e rule)', async () => {
   const reviewerName = `审核员自投${Date.now()}`
   const reviewerSubmitted = await createSubmission(reviewerCookie, 'new_shop', {
     shop: { name: reviewerName, category: 'food', district: '南山区', address: '审核员路 1 号', scope: 'branch' },
     recommendation: { extra: '审核员测试菜', notes: ['自审测试'] },
   })
   assert.equal(reviewerSubmitted.response.status, 201)
-  assert.equal((await review(reviewerCookie, reviewerSubmitted.body.submission.id)).response.status, 200)
+  const approvedByReviewer = await review(reviewerCookie, reviewerSubmitted.body.submission.id)
+  assert.equal(approvedByReviewer.response.status, 200)
+  assert.equal(approvedByReviewer.body.submission.status, 'approved')
 
   const adminName = `管理员自投${Date.now()}`
   const adminSubmitted = await createSubmission(adminCookie, 'new_shop', {
@@ -300,10 +339,12 @@ test('reviewers and admins can both review their own submissions', async () => {
     recommendation: { extra: '管理员测试菜', notes: ['自审测试'] },
   })
   assert.equal(adminSubmitted.response.status, 201)
-  assert.equal((await review(adminCookie, adminSubmitted.body.submission.id)).response.status, 200)
+  const approved = await review(adminCookie, adminSubmitted.body.submission.id)
+  assert.equal(approved.response.status, 200)
+  assert.equal(approved.body.submission.status, 'approved')
 })
 
-test('recommendation and report submissions join canonical shop and reject invalid targetKind', async () => {
+test('recommendation and report submissions join canonical shop and validate targetKind', async () => {
   const found = await call('/api/items?q=' + encodeURIComponent(ANCHOR.shopName))
   const shopId = found.body.items[0].id
   const before = await call(`/api/items/${encodeURIComponent(shopId)}`)
@@ -314,10 +355,12 @@ test('recommendation and report submissions join canonical shop and reject inval
     notes: ['这是一条测试的新推荐'],
   })
   assert.equal(recSubmitted.response.status, 201)
-  assert.equal((await review(reviewerCookie, recSubmitted.body.submission.id)).response.status, 200)
+  const recApproved = await review(reviewerCookie, recSubmitted.body.submission.id)
+  assert.equal(recApproved.response.status, 200)
 
   const after = await call(`/api/items/${encodeURIComponent(shopId)}`)
   assert.equal(after.body.recommendations.length, before.body.recommendations.length + 1)
+  assert.ok(after.body.recommendations.some((rec) => rec.recommender === '投稿人'))
 
   const badTargetKind = await createSubmission(memberCookie, 'report', {
     targetKind: 'planet',
@@ -357,6 +400,11 @@ test('shop text reviews support login-only create/edit/withdraw and admin hide/u
   })
   assert.equal(created.response.status, 200)
   const reviewId = created.body.review.id
+  assert.equal(created.body.review.status, 'visible')
+
+  const detail1 = await call(`/api/items/${encodeURIComponent(shopId)}`, { cookie: memberCookie })
+  assert.equal(detail1.body.myReview.id, reviewId)
+  assert.ok(detail1.body.reviews.some((r) => r.id === reviewId))
 
   const edited = await call(`/api/shops/${encodeURIComponent(shopId)}/review`, {
     method: 'POST',
@@ -365,6 +413,12 @@ test('shop text reviews support login-only create/edit/withdraw and admin hide/u
   })
   assert.equal(edited.response.status, 200)
   assert.equal(edited.body.review.id, reviewId)
+  assert.equal(edited.body.review.content, '二刷补充评价，汤头更香。')
+
+  assert.equal((await call('/api/admin/reviews', { cookie: memberCookie })).response.status, 403)
+  const adminList = await call('/api/admin/reviews', { cookie: adminCookie })
+  assert.equal(adminList.response.status, 200)
+  assert.ok(adminList.body.reviews.some((r) => r.id === reviewId))
 
   const hidden = await call(`/api/admin/reviews/${encodeURIComponent(reviewId)}/visibility`, {
     method: 'POST',
@@ -373,6 +427,17 @@ test('shop text reviews support login-only create/edit/withdraw and admin hide/u
   })
   assert.equal(hidden.response.status, 200)
   assert.equal(hidden.body.review.status, 'hidden')
+  const detailHidden = await call(`/api/items/${encodeURIComponent(shopId)}`, { cookie: memberCookie })
+  assert.ok(!detailHidden.body.reviews.some((r) => r.id === reviewId))
+  assert.equal(detailHidden.body.myReview.status, 'hidden')
+
+  const unhidden = await call(`/api/admin/reviews/${encodeURIComponent(reviewId)}/visibility`, {
+    method: 'POST',
+    cookie: adminCookie,
+    body: { hidden: false },
+  })
+  assert.equal(unhidden.response.status, 200)
+  assert.equal(unhidden.body.review.status, 'visible')
 
   const withdrawn = await call(`/api/shops/${encodeURIComponent(shopId)}/review/withdraw`, {
     method: 'POST',
@@ -381,47 +446,151 @@ test('shop text reviews support login-only create/edit/withdraw and admin hide/u
   })
   assert.equal(withdrawn.response.status, 200)
   assert.equal(withdrawn.body.withdrawn, true)
+  const detailAfter = await call(`/api/items/${encodeURIComponent(shopId)}`, { cookie: memberCookie })
+  assert.equal(detailAfter.body.myReview, null)
 })
 
-test('logged-in users rate one recommendation 夯 or 拉, switch and cancel, reject boolean value, and invalidate read cache', async () => {
+test('logged-in users AND signed guests can vote per recommendation and check in, with HMAC verification, per-IP rate limiting (429), and SQLite cache invalidation', async () => {
   const found = await call('/api/items?q=' + encodeURIComponent(ANCHOR.shopName), { cookie: memberCookie })
   const shopId = found.body.items[0].id
   const before = await call(`/api/items/${encodeURIComponent(shopId)}`, { cookie: memberCookie })
   const recId = before.body.recommendations[0].id
   const statsBefore = await call('/api/stats')
 
-  const vote = (value, cookie = memberCookie) => call(`/api/recommendations/${encodeURIComponent(recId)}/vote`, {
+  const vote = (value, cookie = memberCookie, headers = {}, csrf = true) => call(`/api/recommendations/${encodeURIComponent(recId)}/vote`, {
     method: 'POST',
     cookie,
+    csrf,
+    headers,
     body: { value },
   })
+  const checkin = (cookie = memberCookie, headers = {}, csrf = true) => call(`/api/shops/${encodeURIComponent(shopId)}/checkin`, {
+    method: 'POST',
+    cookie,
+    csrf,
+    headers,
+  })
 
-  // Upstream login-only voting rule preserved in PR #1.
-  assert.equal((await vote(1, null)).response.status, 401)
-  assert.equal((await vote(true)).response.status, 400)
-  assert.equal((await vote(0)).response.status, 400)
-
-  const positive = await vote(1)
-  assert.equal(positive.response.status, 200)
-  assert.equal(positive.body.value, 1)
-  assert.equal(positive.body.siteLikes, 1)
-  const statsAfter = await call('/api/stats')
-  assert.equal(statsAfter.body.totals.siteLikes, statsBefore.body.totals.siteLikes + 1)
-
-  const negative = await vote(-1)
-  assert.equal(negative.response.status, 200)
-  assert.equal(negative.body.siteDislikes, 1)
-
-  const cancelled = await vote(-1)
-  assert.equal(cancelled.response.status, 200)
-  assert.equal(cancelled.body.value, 0)
-
-  const oldShopEndpoint = await call(`/api/shops/${encodeURIComponent(shopId)}/vote`, {
+  // Old shop-level /vote endpoint stays 404 (upstream invariant).
+  const oldShopVote = await call(`/api/shops/${encodeURIComponent(shopId)}/vote`, {
     method: 'POST',
     cookie: memberCookie,
     body: { value: 1 },
   })
-  assert.equal(oldShopEndpoint.response.status, 404)
+  assert.equal(oldShopVote.response.status, 404)
+
+  // Missing CSRF is rejected even for guests.
+  assert.equal((await vote(1, null, {}, false)).response.status, 403)
+  assert.equal((await checkin(null, {}, false)).response.status, 403)
+
+  // Logged-in user votes 1 -> stats read cache invalidates via PRAGMA data_version!
+  const positive = await vote(1)
+  assert.equal(positive.response.status, 200)
+  assert.equal(positive.body.recommendationId, recId)
+  assert.equal(positive.body.value, 1)
+  assert.equal(positive.body.siteLikes, 1)
+  assert.equal(positive.body.shopSiteLikes, 1)
+  const statsAfter = await call('/api/stats')
+  assert.equal(statsAfter.body.totals.siteLikes, statsBefore.body.totals.siteLikes + 1)
+
+  // Logged-in check-in toggles on.
+  const memberCheckin = await checkin(memberCookie)
+  assert.equal(memberCheckin.response.status, 200)
+  assert.equal(memberCheckin.body.checkedIn, true)
+  assert.equal(memberCheckin.body.siteCheckins, 1)
+
+  // Anonymous guest (IP 198.51.100.10): votes 1 -> receives HMAC-signed v1.<id>.<sig> HttpOnly cookie!
+  const guestIpHeaders = { 'x-forwarded-for': '198.51.100.10' }
+  const guestVote1 = await vote(1, null, guestIpHeaders)
+  assert.equal(guestVote1.response.status, 200)
+  assert.equal(guestVote1.body.value, 1)
+  assert.equal(guestVote1.body.siteLikes, 2)
+  const guestCookie = cookieNamed(guestVote1.response, 'szms_guest')
+  assert.match(guestCookie, /^szms_guest=v1\.[A-Za-z0-9_-]{32,64}\.[A-Za-z0-9_-]{43}$/)
+
+  // DB stores ONLY SHA-256 hash in guest_recommendation_votes, never raw cookie value.
+  const db = new DatabaseSync(dbPath, { readOnly: true })
+  const hashes = db.prepare('SELECT guest_hash FROM guest_recommendation_votes').all().map((r) => r.guest_hash)
+  assert.equal(hashes.length, 1)
+  assert.match(hashes[0], /^[0-9a-f]{64}$/)
+  assert.ok(!guestCookie.includes(hashes[0]))
+  db.close()
+
+  // Guest check-in with same signed cookie reuses identity (no new Set-Cookie) and increments siteCheckins to 2.
+  const guestCheckin = await checkin(guestCookie, guestIpHeaders)
+  assert.equal(guestCheckin.response.status, 200)
+  assert.equal(guestCheckin.body.checkedIn, true)
+  assert.equal(guestCheckin.body.siteCheckins, 2)
+  assert.equal(guestCheckin.response.headers.get('set-cookie'), null)
+
+  // GET /api/items/:id reflects guest's own myVote & checkedIn, while tampered cookie is rejected (myVote=0, checkedIn=false).
+  const guestDetail = await call(`/api/items/${encodeURIComponent(shopId)}`, { cookie: guestCookie })
+  assert.equal(guestDetail.body.recommendations.find((r) => r.id === recId).myVote, 1)
+  assert.equal(guestDetail.body.item.checkedIn, true)
+  assert.equal(guestDetail.body.item.siteCheckins, 2)
+
+  // Mutating BOTH significant signature bits (first char) AND trailing unused padding bits (last char) MUST be rejected!
+  const B64URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+  const [, rawPart, sigPart] = guestCookie.slice('szms_guest='.length).split('.')
+  const firstMutated = `szms_guest=v1.${rawPart}.${B64URL[(B64URL.indexOf(sigPart[0]) + 1) % 64]}${sigPart.slice(1)}`
+  const lastIdx = B64URL.indexOf(sigPart.at(-1))
+  const paddingBitMutated = `szms_guest=v1.${rawPart}.${sigPart.slice(0, -1)}${B64URL[lastIdx ^ 1]}`
+  for (const forged of [firstMutated, paddingBitMutated]) {
+    const tamperedDetail = await call(`/api/items/${encodeURIComponent(shopId)}`, { cookie: forged })
+    assert.equal(tamperedDetail.body.recommendations.find((r) => r.id === recId).myVote, 0)
+    assert.equal(tamperedDetail.body.item.checkedIn, false)
+  }
+
+  // P1-1 anti-abuse: cookie-less flood from a single IP hits 429 rate_limited (mintLimit=2) with Retry-After!
+  const floodHeaders = { 'x-forwarded-for': '198.51.100.99' }
+  const f1 = await vote(1, null, floodHeaders)
+  assert.equal(f1.response.status, 200)
+  const f2 = await vote(1, null, floodHeaders)
+  assert.equal(f2.response.status, 200)
+  const f3 = await vote(1, null, floodHeaders)
+  assert.equal(f3.response.status, 429)
+  assert.equal(f3.body.error.code, 'rate_limited')
+  assert.ok(Number(f3.response.headers.get('retry-after')) >= 1)
+
+  // P1-2a anti-bypass on Node/VPS: rotating spoofed CF-Connecting-IP headers MUST NOT bypass rate limit!
+  const spoofCf1 = await vote(1, null, { 'cf-connecting-ip': '10.0.1.1' })
+  assert.equal(spoofCf1.response.status, 200)
+  const spoofCf2 = await vote(1, null, { 'cf-connecting-ip': '10.0.2.1' })
+  assert.equal(spoofCf2.response.status, 200)
+  const spoofCf3 = await vote(1, null, { 'cf-connecting-ip': '10.0.3.1' })
+  assert.equal(spoofCf3.response.status, 429)
+
+  // P1-2a anti-bypass: rotating spoofed leftmost X-Forwarded-For with same proxy-appended rightmost IP MUST NOT bypass!
+  const spoofXff1 = await vote(1, null, { 'x-forwarded-for': '203.0.113.1, 198.51.100.88' })
+  assert.equal(spoofXff1.response.status, 200)
+  const spoofXff2 = await vote(1, null, { 'x-forwarded-for': '203.0.113.2, 198.51.100.88' })
+  assert.equal(spoofXff2.response.status, 200)
+  const spoofXff3 = await vote(1, null, { 'x-forwarded-for': '203.0.113.3, 198.51.100.88' })
+  assert.equal(spoofXff3.response.status, 429)
+
+  // Clean up test votes & checkins so subsequent tests start clean.
+  await vote(1, cookieNamed(spoofXff1.response, 'szms_guest'), { 'x-forwarded-for': '198.51.100.88' })
+  await vote(1, cookieNamed(spoofXff2.response, 'szms_guest'), { 'x-forwarded-for': '198.51.100.88' })
+  await vote(1, cookieNamed(spoofCf1.response, 'szms_guest'))
+  await vote(1, cookieNamed(spoofCf2.response, 'szms_guest'))
+  await vote(1, cookieNamed(f1.response, 'szms_guest'), floodHeaders)
+  await vote(1, cookieNamed(f2.response, 'szms_guest'), floodHeaders)
+  await vote(1, guestCookie, guestIpHeaders)
+  await checkin(guestCookie, guestIpHeaders)
+  await vote(1, memberCookie)
+  await checkin(memberCookie)
+
+  // Invalid vote values (0, true) return 400; blacklist-only shop checkin returns 404 without minting cookie.
+  assert.equal((await vote(0)).response.status, 400)
+  assert.equal((await vote(true)).response.status, 400)
+  const warnings = await call('/api/warnings?q=' + encodeURIComponent(ANCHOR.blackOnlyQuery))
+  const blackOnlyShopId = warnings.body.groups[0].shopId
+  const blackCheckin = await call(`/api/shops/${encodeURIComponent(blackOnlyShopId)}/checkin`, {
+    method: 'POST',
+    headers: { 'x-forwarded-for': '198.51.100.77' },
+  })
+  assert.equal(blackCheckin.response.status, 404)
+  assert.equal(blackCheckin.response.headers.get('set-cookie'), null)
 })
 
 test('one user can rate several recommendations in the same shop independently', async () => {
@@ -439,11 +608,21 @@ test('one user can rate several recommendations in the same shop independently',
     body: { value },
   })
 
-  assert.equal((await vote(firstRec.id, -1)).response.status, 200)
-  assert.equal((await vote(secondRec.id, 1)).response.status, 200)
+  const v1 = await vote(firstRec.id, -1)
+  assert.equal(v1.response.status, 200)
+  assert.equal(v1.body.siteDislikes, 1)
+  assert.equal(v1.body.shopSiteDislikes, 1)
+
+  const v2 = await vote(secondRec.id, 1)
+  assert.equal(v2.response.status, 200)
+  assert.equal(v2.body.siteLikes, 1)
+  assert.equal(v2.body.shopSiteLikes, 1)
+  assert.equal(v2.body.shopSiteDislikes, 1)
+
   const detail = await call(`/api/items/${encodeURIComponent(shop.id)}`, { cookie: memberCookie })
   assert.equal(detail.body.recommendations.find((r) => r.id === firstRec.id).myVote, -1)
   assert.equal(detail.body.recommendations.find((r) => r.id === secondRec.id).myVote, 1)
+
   await vote(firstRec.id, -1)
   await vote(secondRec.id, 1)
 })
@@ -459,6 +638,7 @@ test('wechat oauth supports both channels, rejects HEAD callback without consumi
   const stateA = new URL(startA.body.url).searchParams.get('state')
   const stateCookieA = cookieNamed(startA.response, 'szms_oauth_state')
 
+  // HEAD on OAuth callback must return 405 and NOT consume the state token.
   const headCb = await call(`/api/auth/wechat/callback?code=service-a&state=${encodeURIComponent(stateA)}`, {
     method: 'HEAD',
     cookie: stateCookieA,
@@ -477,9 +657,23 @@ test('wechat oauth supports both channels, rejects HEAD callback without consumi
   const meA = await call('/api/auth/me', { cookie: sessionA })
   assert.equal(meA.body.user.displayName, '微信甲')
   assert.deepEqual(meA.body.user.wechatChannels, ['service_account'])
+  assert.equal(meA.body.user.hasLoginCode, false)
+
+  wechatFixtures.set('website-a', { openid: 'openid-a-web', unionid: 'unionid-a', nickname: '微信甲', avatarUrl: null })
+  const startB = await call('/api/auth/wechat/start', { method: 'POST', body: { channel: 'website_app' } })
+  const stateB = new URL(startB.body.url).searchParams.get('state')
+  const callbackB = await call(`/api/auth/wechat/callback?code=website-a&state=${encodeURIComponent(stateB)}`, {
+    cookie: cookieNamed(startB.response, 'szms_oauth_state'),
+    redirect: 'manual',
+  })
+  assert.equal(callbackB.response.status, 302)
+  const meB = await call('/api/auth/me', { cookie: cookieNamed(callbackB.response, 'szms_session') })
+  assert.equal(meB.body.user.id, meA.body.user.id)
+  assert.deepEqual(meB.body.user.wechatChannels.sort(), ['service_account', 'website_app'])
 
   const generated = await call('/api/auth/login-code', { method: 'POST', cookie: sessionA, body: {} })
   assert.equal(generated.response.status, 200)
+  assert.ok(generated.body.inviteCode)
   const codeLogin = await call('/api/auth/login', { method: 'POST', body: { code: generated.body.inviteCode } })
   assert.equal(codeLogin.response.status, 200)
   assert.equal(codeLogin.body.user.id, meA.body.user.id)
@@ -500,6 +694,13 @@ test('admins can change user roles and the last admin is protected', async () =>
   })
   assert.equal(changed.response.status, 200)
   assert.equal(changed.body.user.role, 'reviewer')
+
+  const denied = await call(`/api/admin/users/${encodeURIComponent(userId)}/role`, {
+    method: 'POST',
+    cookie: reviewerCookie,
+    body: { role: 'admin' },
+  })
+  assert.equal(denied.response.status, 403)
 
   const adminMe = await call('/api/auth/me', { cookie: adminCookie })
   const lastAdmin = await call(`/api/admin/users/${encodeURIComponent(adminMe.body.user.id)}/role`, {
